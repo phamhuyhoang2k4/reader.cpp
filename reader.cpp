@@ -79,17 +79,32 @@ uintptr_t find_module_base(pid_t pid, const char *mod_name) {
     snprintf(path, sizeof(path), "/proc/%d/maps", pid);
     std::ifstream maps(path);
     std::string line;
+
+    uintptr_t last_ro_zero = 0;
+    uintptr_t fallback = 0;
+
     while (std::getline(maps, line)) {
-        if (line.find(mod_name) != std::string::npos) {
-            auto dash = line.find('-');
-            if (dash != std::string::npos) {
-                return std::stoull(line.substr(0, dash), nullptr, 16);
-            }
+        if (line.find(mod_name) == std::string::npos) continue;
+
+        unsigned long start = 0, end = 0, offset = 0;
+        char perms[8] = {0};
+        if (sscanf(line.c_str(), "%lx-%lx %7s %lx", &start, &end, perms, &offset) != 4) continue;
+
+        if (fallback == 0) fallback = static_cast<uintptr_t>(start);
+
+        // Luu phan doan header ELF (r--p, offset 0) gan nhat
+        if (perms[0] == 'r' && perms[2] != 'x' && offset == 0) {
+            last_ro_zero = static_cast<uintptr_t>(start);
+        }
+
+        // Gap phan doan ma thuc thi (r-xp) -> phan doan r--p ngay truoc no la base thuc
+        if (perms[0] == 'r' && perms[2] == 'x') {
+            if (offset == 0) return static_cast<uintptr_t>(start);
+            if (last_ro_zero != 0) return last_ro_zero;
         }
     }
-    return 0;
+    return fallback;
 }
-
 void probe_match_data(pid_t pid, uintptr_t il2cpp_base) {
     constexpr uintptr_t RVA_GAMEFACADE_GOT = 0xA72E4E0;
 
