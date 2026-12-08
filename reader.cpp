@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -21,14 +22,15 @@ namespace Offsets {
     constexpr uintptr_t LOCAL_PLAYER    = 0xD8;
     constexpr uintptr_t PLAYER_DICT     = 0x148;
 
+    constexpr uintptr_t CAM_MGR_MAIN    = 0x20;
+    constexpr uintptr_t CAM_NATIVE_PTR  = 0x10;
+    constexpr uintptr_t CAM_VP_MATRIX   = 0x100; // Du phong: 0x30C
+
     constexpr uintptr_t PLR_CACHED_PTR  = 0x10;
     constexpr uintptr_t PLR_IS_DEAD     = 0x7C;
+    constexpr uintptr_t PLR_TEAM_INDEX  = 0x430;
     constexpr uintptr_t PLR_NICKNAME    = 0x498;
-    constexpr uintptr_t PLR_FOLLOW_CAM  = 0x690;
-
-    constexpr uintptr_t CAM_MGR_CAM1    = 0x20;
-    constexpr uintptr_t CAM_MGR_CAM2    = 0x28;
-    constexpr uintptr_t CAM_BASE_CAM    = 0x30;
+    constexpr uintptr_t PLR_IS_BOT      = 0x4A0;
 
     constexpr uintptr_t UNITY_GO        = 0x30;
     constexpr uintptr_t UNITY_COMP_ARR  = 0x30;
@@ -38,6 +40,12 @@ namespace Offsets {
 
 constexpr float SCREEN_W = 1520.0f;
 constexpr float SCREEN_H = 720.0f;
+constexpr float CENTER_X = SCREEN_W * 0.5f;
+constexpr float CENTER_Y = SCREEN_H * 0.5f;
+
+struct Vec2 {
+    float x, y;
+};
 
 struct Vec3 {
     float x, y, z;
@@ -48,6 +56,7 @@ struct TransformTRS {
     float rx, ry, rz, rw;
     float sx, sy, sz, sw;
 };
+static_assert(sizeof(TransformTRS) == 48, "TransformTRS must be 48 bytes");
 
 struct DictEntry24 {
     int32_t hashCode;
@@ -55,14 +64,25 @@ struct DictEntry24 {
     uint64_t key;
     uintptr_t value;
 };
+static_assert(sizeof(DictEntry24) == 24, "DictEntry24 must be 24 bytes");
 
-struct CamCandidate {
-    const char *label;
-    uintptr_t cs_ptr;
-    uintptr_t native_ptr;
-    std::vector<uint8_t> snap1;
-    std::vector<uint8_t> snap2;
+struct Target2D {
+    std::string nick;
+    int32_t team;
+    bool is_bot;
+    float dist;
+    bool in_front;
+    bool on_screen;
+    Vec2 feet_2d;
+    Vec2 head_2d;
+    float box_h;
+    float dx;
+    float dy;
+    float fov_px;
 };
+
+static volatile sig_atomic_t g_running = 1;
+static void handle_sigint(int) { g_running = 0; }
 
 static uintptr_t untag_ptr(uintptr_t addr) {
     return addr & 0x00FFFFFFFFFFFFFFULL;
@@ -226,26 +246,31 @@ std::vector<uintptr_t> get_players(pid_t pid, uintptr_t matchObj, uintptr_t loca
     return players;
 }
 
-bool project_point(const float m[16], bool col_major, const Vec3 &p, float &sx, float &sy, float &w) {
-    float x, y;
-    if (col_major) {
-        x = p.x * m[0] + p.y * m[4] + p.z * m[8]  + m[12];
-        y = p.x * m[1] + p.y * m[5] + p.z * m[9]  + m[13];
-        w = p.x * m[3] + p.y * m[7] + p.z * m[11] + m[15];
-    } else {
-        x = p.x * m[0]  + p.y * m[1]  + p.z * m[2]  + m[3];
-        y = p.x * m[4]  + p.y * m[5]  + p.z * m[6]  + m[7];
-        w = p.x * m[12] + p.y * m[13] + p.z * m[14] + m[15];
-    }
+// Doc ma tran View-Projection 4x4 (ColMajor, Y-Chuan) tu Cam1 + 0x100
+bool read_camera_vp(pid_t pid, uintptr_t matchGame, float vp[16]) {
+    uintptr_t cam_mgr = untag_ptr(read_val<uintptr_t>(pid, matchGame + Offsets::CAM_MGR));
+    if (!is_valid_ptr(cam_mgr)) return false;
+    uintptr_t cam_cs  = untag_ptr(read_val<uintptr_t>(pid, cam_mgr + Offsets::CAM_MGR_MAIN));
+    if (!is_valid_ptr(cam_cs)) return false;
+    uintptr_t cam_nat = untag_ptr(read_val<uintptr_t>(pid, cam_cs + Offsets::CAM_NATIVE_PTR));
+    if (!is_valid_ptr(cam_nat)) return false;
+    return read_mem(pid, cam_nat + Offsets::CAM_VP_MATRIX, vp, sizeof(float) * 16);
+}
+
+bool world_to_screen(const float m[16], const Vec3 &p, Vec2 &out) {
+    float x = p.x * m[0] + p.y * m[4] + p.z * m[8]  + m[12];
+    float y = p.x * m[1] + p.y * m[5] + p.z * m[9]  + m[13];
+    float w = p.x * m[3] + p.y * m[7] + p.z * m[11] + m[15];
     if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(w) || w <= 0.1f) return false;
-    float ndc_x = x / w;
-    float ndc_y = y / w;
-    sx = (SCREEN_W * 0.5f) * (1.0f + ndc_x);
-    sy = (SCREEN_H * 0.5f) * (1.0f - ndc_y);
-    return std::isfinite(sx) && std::isfinite(sy);
+
+    out.x = CENTER_X * (1.0f + x / w);
+    out.y = CENTER_Y * (1.0f - y / w);
+    return std::isfinite(out.x) && std::isfinite(out.y);
 }
 
 int main() {
+    signal(SIGINT, handle_sigint);
+
     pid_t pid = find_pid("com.dts.freefireth");
     if (pid <= 0) {
         printf("[-] Khong tim thay tien trinh com.dts.freefireth\n");
@@ -259,154 +284,100 @@ int main() {
         return 1;
     }
 
-    uintptr_t slot      = read_val<uintptr_t>(pid, base + Offsets::GAMEFACADE_GOT);
-    uintptr_t cls       = read_val<uintptr_t>(pid, slot);
-    uintptr_t statics   = read_val<uintptr_t>(pid, cls + Offsets::STATIC_FIELDS);
-    uintptr_t matchGame = read_val<uintptr_t>(pid, statics + Offsets::CUR_MATCH_GAME);
-    uintptr_t matchObj  = is_valid_ptr(matchGame) ? read_val<uintptr_t>(pid, matchGame + Offsets::M_MATCH) : 0;
-    uintptr_t localPlr  = is_valid_ptr(matchObj)  ? untag_ptr(read_val<uintptr_t>(pid, matchObj + Offsets::LOCAL_PLAYER)) : 0;
-
-    if (!is_valid_ptr(localPlr)) {
-        printf("[-] LocalPlayer=0. Hay vao Khu Huan Luyen truoc.\n");
+    uintptr_t slot    = read_val<uintptr_t>(pid, base + Offsets::GAMEFACADE_GOT);
+    uintptr_t cls     = read_val<uintptr_t>(pid, slot);
+    uintptr_t statics = read_val<uintptr_t>(pid, cls + Offsets::STATIC_FIELDS);
+    if (!is_valid_ptr(statics)) {
+        printf("[-] Khong doc duoc GameFacade static_fields\n");
         return 1;
     }
 
-    Vec3 my_pos{};
-    if (!get_player_world_pos(pid, localPlr, my_pos)) {
-        printf("[-] Khong doc duoc toa do LocalPlayer.\n");
-        return 1;
-    }
-
-    // Thu thap cac nguon UnityEngine.Camera
-    uintptr_t cam_mgr    = untag_ptr(read_val<uintptr_t>(pid, matchGame + Offsets::CAM_MGR));
-    uintptr_t follow_cam = untag_ptr(read_val<uintptr_t>(pid, localPlr + Offsets::PLR_FOLLOW_CAM));
-
-    uintptr_t c1 = is_valid_ptr(cam_mgr)    ? untag_ptr(read_val<uintptr_t>(pid, cam_mgr + Offsets::CAM_MGR_CAM1)) : 0;
-    uintptr_t c2 = is_valid_ptr(cam_mgr)    ? untag_ptr(read_val<uintptr_t>(pid, cam_mgr + Offsets::CAM_MGR_CAM2)) : 0;
-    uintptr_t c3 = is_valid_ptr(follow_cam) ? untag_ptr(read_val<uintptr_t>(pid, follow_cam + Offsets::CAM_BASE_CAM)) : 0;
-
-    printf("[+] CamMgr=0x%lx | FollowCam=0x%lx\n", (unsigned long)cam_mgr, (unsigned long)follow_cam);
-    printf("[+] Cam1(Mgr+0x20)=0x%lx | Cam2(Mgr+0x28)=0x%lx | Cam3(Follow+0x30)=0x%lx\n",
-           (unsigned long)c1, (unsigned long)c2, (unsigned long)c3);
-
-    std::vector<CamCandidate> cams;
-    auto add_cam = [&](const char *label, uintptr_t cs_ptr) {
-        if (!is_valid_ptr(cs_ptr)) return;
-        uintptr_t nat = untag_ptr(read_val<uintptr_t>(pid, cs_ptr + 0x10));
-        if (!is_valid_ptr(nat)) return;
-        for (const auto &existing : cams) {
-            if (existing.native_ptr == nat) return; // trung lap
+    while (g_running) {
+        if (kill(pid, 0) != 0) {
+            printf("\n[-] Tien trinh game da dong.\n");
+            break;
         }
-        cams.push_back({ label, cs_ptr, nat, std::vector<uint8_t>(0x500), std::vector<uint8_t>(0x500) });
-    };
 
-    add_cam("Cam1(Mgr+0x20)", c1);
-    add_cam("Cam2(Mgr+0x28)", c2);
-    add_cam("Cam3(Follow+0x30)", c3);
+        printf("\033[2J\033[H");
+        printf("=== FF_READER LIVE 2D W2S (%.0fx%.0f | Tam: %.0f,%.0f | Ctrl+C de dung) ===\n",
+               SCREEN_W, SCREEN_H, CENTER_X, CENTER_Y);
 
-    if (cams.empty()) {
-        printf("[-] Khong tim thay Native Camera hop le nao.\n");
-        return 1;
-    }
+        uintptr_t matchGame = read_val<uintptr_t>(pid, statics + Offsets::CUR_MATCH_GAME);
+        uintptr_t matchObj  = is_valid_ptr(matchGame) ? read_val<uintptr_t>(pid, matchGame + Offsets::M_MATCH) : 0;
+        uintptr_t localPlr  = is_valid_ptr(matchObj)  ? untag_ptr(read_val<uintptr_t>(pid, matchObj + Offsets::LOCAL_PLAYER)) : 0;
 
-    for (auto &cam : cams) {
-        printf("[+] Native %s: CS=0x%lx -> Native=0x%lx\n",
-               cam.label, (unsigned long)cam.cs_ptr, (unsigned long)cam.native_ptr);
-        read_mem(pid, cam.native_ptr, cam.snap1.data(), cam.snap1.size());
-    }
-
-    printf("\n>>> DUNG YEN NHAN VAT, CHI XOAY CAMERA SANG TRAI/PHAI TRONG 3 GIAY... <<<\n");
-    for (int s = 3; s >= 1; --s) {
-        printf("  Con %d giay...\n", s);
-        fflush(stdout);
-        sleep(1);
-    }
-
-    // Doc lai toa do va snapshot Camera sau khi xoay
-    get_player_world_pos(pid, localPlr, my_pos);
-    Vec3 my_feet = my_pos;
-    Vec3 my_head = { my_pos.x, my_pos.y + 1.65f, my_pos.z };
-
-    // Tim 1 nguoi choi gan nhat de chieu thu
-    uintptr_t local_klass = untag_ptr(read_val<uintptr_t>(pid, localPlr));
-    auto players = get_players(pid, matchObj, local_klass);
-    bool has_near = false;
-    Vec3 near_pos{};
-    float near_dist = 99999.0f;
-    std::string near_nick;
-
-    for (uintptr_t p : players) {
-        if (p == localPlr) continue;
-        if (read_val<uint8_t>(pid, p + Offsets::PLR_IS_DEAD) != 0) continue;
-        Vec3 pos{};
-        if (!get_player_world_pos(pid, p, pos)) continue;
-        float d = vec3_dist(my_pos, pos);
-        if (d < near_dist) {
-            near_dist = d;
-            near_pos  = pos;
-            near_nick = read_il2cpp_string(pid, read_val<uintptr_t>(pid, p + Offsets::PLR_NICKNAME));
-            has_near  = true;
+        if (!is_valid_ptr(localPlr)) {
+            printf("[*] Dang cho vao tran / Khu Huan Luyen...\n");
+            fflush(stdout);
+            usleep(400000);
+            continue;
         }
-    }
 
-    printf("\n[*] Ket qua do ma tran View-Projection (4x4) tren man hinh %.0fx%.0f:\n", SCREEN_W, SCREEN_H);
-    int total_hits = 0;
+        Vec3 my_pos{};
+        float vp[16]{};
+        if (!get_player_world_pos(pid, localPlr, my_pos) || !read_camera_vp(pid, matchGame, vp)) {
+            printf("[*] Dang doi khoi tao Transform & Camera...\n");
+            fflush(stdout);
+            usleep(200000);
+            continue;
+        }
 
-    for (auto &cam : cams) {
-        if (!read_mem(pid, cam.native_ptr, cam.snap2.data(), cam.snap2.size())) continue;
+        uintptr_t local_klass = untag_ptr(read_val<uintptr_t>(pid, localPlr));
+        int32_t my_team       = read_val<int32_t>(pid, localPlr + Offsets::PLR_TEAM_INDEX);
+        auto raw_players      = get_players(pid, matchObj, local_klass);
 
-        for (size_t off = 0; off + 64 <= cam.snap2.size(); off += 4) {
-            float m1[16], m2[16];
-            std::memcpy(m1, cam.snap1.data() + off, 64);
-            std::memcpy(m2, cam.snap2.data() + off, 64);
+        std::vector<Target2D> targets;
+        targets.reserve(raw_players.size());
 
-            bool ok_vals = true;
-            float diff_sum = 0.0f;
-            for (int k = 0; k < 16; ++k) {
-                if (!std::isfinite(m1[k]) || !std::isfinite(m2[k]) ||
-                    std::fabs(m1[k]) > 100000.0f || std::fabs(m2[k]) > 100000.0f) {
-                    ok_vals = false;
-                    break;
-                }
-                diff_sum += std::fabs(m1[k] - m2[k]);
+        for (uintptr_t p : raw_players) {
+            if (p == localPlr) continue;
+            if (read_val<uint8_t>(pid, p + Offsets::PLR_IS_DEAD) != 0) continue;
+
+            Vec3 feet_3d{};
+            if (!get_player_world_pos(pid, p, feet_3d)) continue;
+            Vec3 head_3d = { feet_3d.x, feet_3d.y + 1.65f, feet_3d.z };
+
+            Target2D t{};
+            t.nick   = read_il2cpp_string(pid, read_val<uintptr_t>(pid, p + Offsets::PLR_NICKNAME));
+            t.team   = read_val<int32_t>(pid, p + Offsets::PLR_TEAM_INDEX);
+            t.is_bot = read_val<uint8_t>(pid, p + Offsets::PLR_IS_BOT) != 0;
+            t.dist   = vec3_dist(my_pos, feet_3d);
+
+            Vec2 f2{}, h2{};
+            bool ok_f = world_to_screen(vp, feet_3d, f2);
+            bool ok_h = world_to_screen(vp, head_3d, h2);
+            t.in_front = ok_f && ok_h;
+
+            if (t.in_front) {
+                t.feet_2d   = f2;
+                t.head_2d   = h2;
+                t.box_h     = f2.y - h2.y;
+                t.dx        = h2.x - CENTER_X;
+                t.dy        = h2.y - CENTER_Y;
+                t.fov_px    = std::hypot(t.dx, t.dy);
+                t.on_screen = (h2.x >= -60.0f && h2.x <= SCREEN_W + 60.0f &&
+                               h2.y >= -60.0f && f2.y <= SCREEN_H + 60.0f);
+            } else {
+                t.fov_px = 99999.0f;
             }
-            if (!ok_vals || diff_sum < 0.05f) continue;
-
-            for (int mode = 0; mode < 2; ++mode) {
-                bool col_major = (mode == 0);
-                float f_sx, f_sy, f_w;
-                float h_sx, h_sy, h_w;
-                if (!project_point(m2, col_major, my_feet, f_sx, f_sy, f_w)) continue;
-                if (!project_point(m2, col_major, my_head, h_sx, h_sy, h_w)) continue;
-
-                // Loai bo ma tran View thuan (w luon ~1.0) va cac ma tran khong phai VP
-                if (f_w < 1.2f || f_w > 18.0f || h_w < 1.2f || h_w > 18.0f) continue;
-
-                // Nhan vat o goc nhin thu 3 luon nam gan vung giua man hinh
-                if (f_sx < 150.0f || f_sx > SCREEN_W - 150.0f) continue;
-                if (f_sy < 0.0f || f_sy > SCREEN_H + 80.0f) continue;
-
-                float dy = f_sy - h_sy;
-                if (std::fabs(dy) < 30.0f || std::fabs(dy) > 550.0f) continue;
-
-                const char *layout_str = col_major ? "ColMajor" : "RowMajor";
-                const char *yaxis_str  = (dy > 0.0f) ? "Y-Chuan" : "Y-Dao(Vulkan)";
-                printf("  [HIT] %s + 0x%03zx | %s | %s | w=%.2f | ME_Feet(%.0f,%.0f) Head(%.0f,%.0f)\n",
-                       cam.label, off, layout_str, yaxis_str, f_w, f_sx, f_sy, h_sx, h_sy);
-
-                if (has_near) {
-                    float nsx, nsy, nw;
-                    bool vis = project_point(m2, col_major, { near_pos.x, near_pos.y + 1.0f, near_pos.z }, nsx, nsy, nw);
-                    printf("        -> Muc tieu gan nhat '%s' (%.1fm): %s (%.0f, %.0f) w=%.2f\n",
-                           near_nick.c_str(), near_dist, vis ? "TRUOC MAT" : "SAU LUNG", nsx, nsy, nw);
-                }
-                ++total_hits;
-            }
+            targets.push_back(std::move(t));
         }
-    }
 
-    if (total_hits == 0) {
-        printf("[-] Khong loc ra ma tran VP nao. Hay dam bao ban da xoay camera trong luc dem nguoc.\n");
-    }
-    return 0;
-}
+        // Uu tien hien muc tieu trong man hinh (gan tam ngam nhat) len dau
+        std::sort(targets.begin(), targets.end(), [](const Target2D &a, const Target2D &b) {
+            if (a.on_screen != b.on_screen) return a.on_screen > b.on_screen;
+            if (a.on_screen) return a.fov_px < b.fov_px;
+            return a.dist < b.dist;
+        });
+
+        printf("-------------------------------------------------------------------------------------\n");
+        printf(" STT | TT       | TEN              | K/C    | HEAD (X, Y)   | BOX_H | LECH TAM (dx,dy)\n");
+        printf("-------------------------------------------------------------------------------------\n");
+
+        int visible_cnt = 0;
+        for (size_t i = 0; i < targets.size(); ++i) {
+            const auto &t = targets[i];
+            if (t.on_screen) {
+                ++visible_cnt;
+                const char *mark = (t.fov_px < 45.0f) ? ">>TRUNG<<" : "TRONG_MH ";
+                printf(" %3zu | %-8s | %-16s | %
