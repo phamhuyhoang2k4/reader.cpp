@@ -397,9 +397,10 @@ int main(int argc, char **argv) {
                 if (!world_to_screen(vp, feet_3d, f2) || !world_to_screen(vp, head_3d, h2)) continue;
 
                 float box_h = f2.y - h2.y;
-                if (box_h < 6.0f || box_h > SCREEN_H * 1.4f) continue;
-                if (h2.x < -80.0f || h2.x > SCREEN_W + 80.0f) continue;
-                if (f2.y < -80.0f || h2.y > SCREEN_H + 80.0f) continue;
+                // Ha nguong xuong 0.5px de giu lai toan bo muc tieu tam xa co trong RAM
+                if (box_h < 0.5f || box_h > SCREEN_H * 1.6f) continue;
+                if (h2.x < -120.0f || h2.x > SCREEN_W + 120.0f) continue;
+                if (f2.y < -120.0f || h2.y > SCREEN_H + 120.0f) continue;
 
                 OverlayTarget t{};
                 t.head_x  = h2.x;
@@ -412,6 +413,13 @@ int main(int argc, char **argv) {
                 t.is_bot  = read_val<uint8_t>(pid, p + Offsets::PLR_IS_BOT) != 0 ? 1 : 0;
                 t.nick    = read_il2cpp_string(pid, read_val<uintptr_t>(pid, p + Offsets::PLR_NICKNAME));
                 visible.push_back(std::move(t));
+            }
+
+            // Sap xep gan -> xa de uu tien goi tin va ve muc tieu gan de len tren
+            std::sort(visible.begin(), visible.end(),
+                      [](const OverlayTarget &a, const OverlayTarget &b) {
+                          return a.dist < b.dist;
+                      });
             }
         }
 
