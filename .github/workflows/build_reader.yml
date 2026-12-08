@@ -1,0 +1,19 @@
+name: Build ff_reader
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'reader.cpp'
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile ARM64 binary
+        run: |
+          NDK_BIN="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          "$NDK_BIN/aarch64-linux-android29-clang++" -O2 -std=c++17 -static-libstdc++ reader.cpp -o ff_reader
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ff_reader_arm64
+          path: ff_reader
