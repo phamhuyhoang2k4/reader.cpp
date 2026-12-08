@@ -420,6 +420,7 @@ int main(int argc, char **argv) {
                       [](const OverlayTarget &a, const OverlayTarget &b) {
                           return a.dist < b.dist;
                       });
+        }
             }
         }
 
