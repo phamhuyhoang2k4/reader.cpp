@@ -1,3 +1,6 @@
+#include <fcntl.h>
+#include <linux/input.h>
+#include <linux/uinput.h>
 #include <algorithm>
 #include <arpa/inet.h>
 #include <cerrno>
@@ -284,11 +287,151 @@ int run_udp_listener() {
     return 0;
 }
 
+class UInputTouch {
+    int fd_ = -1;
+    int tracking_id_ = 100;
+    bool active_ = false;
+
+    void emit(uint16_t type, uint16_t code, int32_t val) {
+        struct input_event ev{};
+        ev.type  = type;
+        ev.code  = code;
+        ev.value = val;
+        (void)write(fd_, &ev, sizeof(ev));
+    }
+
+    // Quy doi toa do ngang (1520x720) -> truc tho (720x1520) cho SurfaceOrientation = 1
+    static void landscape_to_raw(int lx, int ly, int &rx, int &ry) {
+        if (lx < 0) lx = 0; else if (lx > 1519) lx = 1519;
+        if (ly < 0) ly = 0; else if (ly > 719)  ly = 719;
+        rx = 719 - ly;
+        ry = lx;
+    }
+
+public:
+    bool init() {
+        fd_ = open("/dev/uinput", O_WRONLY | O_NONBLOCK);
+        if (fd_ < 0) {
+            printf("[-] Khong mo duoc /dev/uinput: %s\n", strerror(errno));
+            return false;
+        }
+
+        ioctl(fd_, UI_SET_EVBIT, EV_KEY);
+        ioctl(fd_, UI_SET_KEYBIT, BTN_TOUCH);
+        ioctl(fd_, UI_SET_EVBIT, EV_ABS);
+        ioctl(fd_, UI_SET_ABSBIT, ABS_MT_SLOT);
+        ioctl(fd_, UI_SET_ABSBIT, ABS_MT_TRACKING_ID);
+        ioctl(fd_, UI_SET_ABSBIT, ABS_MT_POSITION_X);
+        ioctl(fd_, UI_SET_ABSBIT, ABS_MT_POSITION_Y);
+        ioctl(fd_, UI_SET_PROPBIT, INPUT_PROP_DIRECT);
+
+        struct uinput_user_dev uidev{};
+        snprintf(uidev.name, UINPUT_MAX_NAME_SIZE, "ff_virt_touch");
+        uidev.id.bustype = BUS_VIRTUAL;
+        uidev.id.vendor  = 0x1234;
+        uidev.id.product = 0x5678;
+        uidev.id.version = 1;
+
+        uidev.absmin[ABS_MT_SLOT]        = 0;
+        uidev.absmax[ABS_MT_SLOT]        = 9;
+        uidev.absmin[ABS_MT_TRACKING_ID] = 0;
+        uidev.absmax[ABS_MT_TRACKING_ID] = 65535;
+        uidev.absmin[ABS_MT_POSITION_X]  = 0;
+        uidev.absmax[ABS_MT_POSITION_X]  = 719;
+        uidev.absmin[ABS_MT_POSITION_Y]  = 0;
+        uidev.absmax[ABS_MT_POSITION_Y]  = 1519;
+
+        if (write(fd_, &uidev, sizeof(uidev)) != static_cast<ssize_t>(sizeof(uidev))) {
+            printf("[-] Loi ghi uinput_user_dev\n");
+            close(fd_);
+            fd_ = -1;
+            return false;
+        }
+        if (ioctl(fd_, UI_DEV_CREATE) < 0) {
+            printf("[-] Loi UI_DEV_CREATE: %s\n", strerror(errno));
+            close(fd_);
+            fd_ = -1;
+            return false;
+        }
+        usleep(300000); // Cho Android InputReader dang ky thiet bi ao
+        return true;
+    }
+
+    void touch_down(int lx, int ly) {
+        if (fd_ < 0) return;
+        int rx, ry;
+        landscape_to_raw(lx, ly, rx, ry);
+        emit(EV_ABS, ABS_MT_SLOT, 0);
+        emit(EV_ABS, ABS_MT_TRACKING_ID, ++tracking_id_);
+        emit(EV_ABS, ABS_MT_POSITION_X, rx);
+        emit(EV_ABS, ABS_MT_POSITION_Y, ry);
+        emit(EV_KEY, BTN_TOUCH, 1);
+        emit(EV_SYN, SYN_REPORT, 0);
+        active_ = true;
+    }
+
+    void touch_move(int lx, int ly) {
+        if (fd_ < 0 || !active_) return;
+        int rx, ry;
+        landscape_to_raw(lx, ly, rx, ry);
+        emit(EV_ABS, ABS_MT_SLOT, 0);
+        emit(EV_ABS, ABS_MT_POSITION_X, rx);
+        emit(EV_ABS, ABS_MT_POSITION_Y, ry);
+        emit(EV_SYN, SYN_REPORT, 0);
+    }
+
+    void touch_up() {
+        if (fd_ < 0 || !active_) return;
+        emit(EV_ABS, ABS_MT_SLOT, 0);
+        emit(EV_ABS, ABS_MT_TRACKING_ID, -1);
+        emit(EV_KEY, BTN_TOUCH, 0);
+        emit(EV_SYN, SYN_REPORT, 0);
+        active_ = false;
+    }
+
+    void destroy() {
+        if (fd_ >= 0) {
+            touch_up();
+            ioctl(fd_, UI_DEV_DESTROY);
+            close(fd_);
+            fd_ = -1;
+        }
+    }
+
+    ~UInputTouch() { destroy(); }
+};
+
+int run_uinput_test() {
+    UInputTouch touch;
+    if (!touch.init()) return 1;
+
+    printf("[+] Da tao thiet bi cam ung ao 'ff_virt_touch'.\n");
+    printf("[*] Cho 2 giay -> se vuot camera sang PHAI (+250px) trong 0.4 giay...\n");
+    fflush(stdout);
+    sleep(2);
+
+    // Bat dau cham o vung phai man hinh ngang (1000, 360) va vuot sang phai (1250, 360)
+    int start_x = 1000, start_y = 360;
+    touch.touch_down(start_x, start_y);
+    for (int i = 1; i <= 25; ++i) {
+        touch.touch_move(start_x + i * 10, start_y);
+        usleep(16000); // ~60Hz
+    }
+    touch.touch_up();
+
+    printf("[+] Da vuot xong! Cho 1 giay roi huy thiet bi ao.\n");
+    sleep(1);
+    touch.destroy();
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && std::strcmp(argv[1], "--listen") == 0) {
         return run_udp_listener();
     }
-
+    if (argc > 1 && std::strcmp(argv[1], "--test-swipe") == 0) {
+        return run_uinput_test();
+    }
     signal(SIGINT, handle_sigint);
     signal(SIGTERM, handle_sigint);
 
