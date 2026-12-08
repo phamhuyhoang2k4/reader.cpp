@@ -13,6 +13,7 @@
 #include <fstream>
 #include <linux/input.h>
 #include <linux/uinput.h>
+#include <mutex>
 #include <netinet/in.h>
 #include <string>
 #include <sys/socket.h>
@@ -47,12 +48,13 @@ namespace Offsets {
     constexpr uintptr_t UNITY_HIER_TRS  = 0x18;
 }
 
-constexpr float SCREEN_W    = 1520.0f;
-constexpr float SCREEN_H    = 720.0f;
-constexpr float CENTER_X    = SCREEN_W * 0.5f;
-constexpr float CENTER_Y    = SCREEN_H * 0.5f;
-constexpr uint16_t UDP_PORT = 27015;
-constexpr size_t MAX_SEND   = 12;
+constexpr float SCREEN_W      = 1520.0f;
+constexpr float SCREEN_H      = 720.0f;
+constexpr float CENTER_X      = SCREEN_W * 0.5f;
+constexpr float CENTER_Y      = SCREEN_H * 0.5f;
+constexpr uint16_t UDP_DATA_P = 27015;
+constexpr uint16_t UDP_CTRL_P = 27016;
+constexpr size_t MAX_SEND     = 12;
 constexpr const char *AIM_CFG_PATH = "/data/local/tmp/ff_aim.cfg";
 constexpr const char *TOUCH_DEV    = "/dev/input/event2";
 
@@ -83,16 +85,18 @@ struct OverlayTarget {
 };
 
 struct AimConfig {
-    int enabled      = 1;     // 1 = bat ghim tam, 0 = chi chay ESP
-    float fov        = 160.0f;// Ban kinh vong FOV quanh tam (px)
-    float gain       = 0.28f; // He so keo moi khung (nho = muot, lon = nhanh)
-    float max_step   = 28.0f; // Buoc vuot toi da moi khung (px)
-    float deadzone   = 6.0f;  // Vung chet quanh tam de chong rung (px)
-    float aim_y      = 0.08f; // 0.0 = dinh dau, 0.15 = co/nguc tren, 0.4 = giua than
-    float fire_x     = 1300.0f;
-    float fire_y     = 520.0f;
+    int enabled      = 1;
+    float body_pad   = 12.0f;  // Bien dem nho ngoai than dich (px), 0 = phai cham sat than
+    float gain       = 0.32f;  // Luc vuot doc len dau
+    float x_ratio    = 0.60f;  // Luc giu ngang nhe hon (60%) de de xoay lung
+    float max_step   = 28.0f;
+    float deadzone   = 5.0f;
+    float aim_y      = 0.06f;  // 0.06 = vung dau, 0.18 = co/nguc tren
+    float max_dist   = 150.0f; // Bo qua muc tieu qua xa khi kich hoat vuot
+    float fire_x     = 1006.0f;
+    float fire_y     = 406.0f;
     float fire_r     = 170.0f;
-    int always_on    = 0;     // 1 = tu keo khong can giu nut ban (chi dung de test)
+    int always_on    = 0;
 };
 
 static volatile sig_atomic_t g_running = 1;
@@ -266,9 +270,6 @@ bool world_to_screen(const float m[16], const Vec3 &p, Vec2 &out) {
     return std::isfinite(out.x) && std::isfinite(out.y);
 }
 
-// ============================================================================
-// HE THONG CAM UNG AO (/dev/uinput) & DOC NUT BAN (/dev/input/event2)
-// ============================================================================
 class UInputTouch {
     int fd_ = -1;
     int tracking_id_ = 100;
@@ -361,7 +362,6 @@ public:
         emit(EV_SYN, SYN_REPORT, 0);
     }
 
-    // Dich chuyen tuong doi theo (step_x, step_y), tu dong nha & dat lai neu gan mep man hinh
     void nudge(float step_x, float step_y) {
         if (fd_ < 0) return;
         if (!active_) {
@@ -406,8 +406,8 @@ class TouchMonitor {
 
     int fd_ = -1;
     std::atomic<bool> firing_{false};
-    std::atomic<float> fire_x_{1300.0f};
-    std::atomic<float> fire_y_{520.0f};
+    std::atomic<float> fire_x_{1006.0f};
+    std::atomic<float> fire_y_{406.0f};
     std::atomic<float> fire_r_{170.0f};
     std::thread th_;
     bool started_ = false;
@@ -446,7 +446,6 @@ class TouchMonitor {
                 bool hit = false;
                 for (int i = 0; i < 10; ++i) {
                     if (!slots[i].down) continue;
-                    // Quy doi nguoc raw (720x1520) -> ngang (1520x720) cho SurfaceOrientation = 1
                     float lx = static_cast<float>(slots[i].raw_y);
                     float ly = static_cast<float>(719 - slots[i].raw_x);
                     float dx = lx - fx;
@@ -492,57 +491,139 @@ public:
     ~TouchMonitor() { stop(); }
 };
 
-void load_aim_config(AimConfig &cfg, time_t &last_mtime) {
-    struct stat st{};
-    if (stat(AIM_CFG_PATH, &st) != 0) {
-        // Tu tao file cau hinh mac dinh neu chua co
-        if (last_mtime == 0) {
-            std::ofstream out(AIM_CFG_PATH);
-            if (out) {
-                out << "enabled=1\n"
-                    << "fov=160\n"
-                    << "gain=0.28\n"
-                    << "max_step=28\n"
-                    << "deadzone=6\n"
-                    << "aim_y=0.08\n"
-                    << "fire_x=1300\n"
-                    << "fire_y=520\n"
-                    << "fire_r=170\n"
-                    << "always_on=0\n";
-            }
-            last_mtime = 1;
-        }
-        return;
-    }
-    if (st.st_mtime == last_mtime) return;
-    last_mtime = st.st_mtime;
+class ConfigController {
+    std::mutex mtx_;
+    AimConfig cfg_;
+    time_t last_mtime_ = 0;
+    int ctrl_sock_ = -1;
+    std::thread ctrl_th_;
+    bool ctrl_started_ = false;
 
-    std::ifstream in(AIM_CFG_PATH);
-    std::string line;
-    while (std::getline(in, line)) {
-        auto eq = line.find('=');
-        if (eq == std::string::npos) continue;
-        std::string k = line.substr(0, eq);
-        float v = std::strtof(line.substr(eq + 1).c_str(), nullptr);
-        if (k == "enabled")        cfg.enabled   = static_cast<int>(v);
-        else if (k == "fov")       cfg.fov       = v;
-        else if (k == "gain")      cfg.gain      = v;
-        else if (k == "max_step")  cfg.max_step  = v;
-        else if (k == "deadzone")  cfg.deadzone  = v;
-        else if (k == "aim_y")     cfg.aim_y     = v;
-        else if (k == "fire_x")    cfg.fire_x    = v;
-        else if (k == "fire_y")    cfg.fire_y    = v;
-        else if (k == "fire_r")    cfg.fire_r    = v;
-        else if (k == "always_on") cfg.always_on = static_cast<int>(v);
+    void save_file_locked() {
+        std::ofstream out(AIM_CFG_PATH, std::ios::trunc);
+        if (out) {
+            out << "enabled=" << cfg_.enabled << "\n"
+                << "body_pad=" << cfg_.body_pad << "\n"
+                << "gain=" << cfg_.gain << "\n"
+                << "x_ratio=" << cfg_.x_ratio << "\n"
+                << "max_step=" << cfg_.max_step << "\n"
+                << "deadzone=" << cfg_.deadzone << "\n"
+                << "aim_y=" << cfg_.aim_y << "\n"
+                << "max_dist=" << cfg_.max_dist << "\n"
+                << "fire_x=" << cfg_.fire_x << "\n"
+                << "fire_y=" << cfg_.fire_y << "\n"
+                << "fire_r=" << cfg_.fire_r << "\n"
+                << "always_on=" << cfg_.always_on << "\n";
+        }
+        struct stat st{};
+        if (stat(AIM_CFG_PATH, &st) == 0) last_mtime_ = st.st_mtime;
     }
-}
+
+    void ctrl_loop() {
+        char buf[256];
+        while (g_running && ctrl_sock_ >= 0) {
+            ssize_t n = recvfrom(ctrl_sock_, buf, sizeof(buf) - 1, 0, nullptr, nullptr);
+            if (n <= 0) {
+                if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) continue;
+                break;
+            }
+            buf[n] = '\0';
+            // Dinh dang: CFG,enabled,body_pad,gain,aim_y,fire_x,fire_y
+            if (std::strncmp(buf, "CFG,", 4) == 0) {
+                int en = 1;
+                float pad = 12.0f, gn = 0.32f, ay = 0.06f, fx = 1006.0f, fy = 406.0f;
+                if (std::sscanf(buf + 4, "%d,%f,%f,%f,%f,%f", &en, &pad, &gn, &ay, &fx, &fy) == 6) {
+                    std::lock_guard<std::mutex> lk(mtx_);
+                    cfg_.enabled  = en ? 1 : 0;
+                    cfg_.body_pad = std::clamp(pad, 0.0f, 56.0f);
+                    cfg_.gain     = std::clamp(gn, 0.08f, 0.85f);
+                    cfg_.aim_y    = std::clamp(ay, 0.0f, 0.50f);
+                    cfg_.fire_x   = std::clamp(fx, 0.0f, SCREEN_W);
+                    cfg_.fire_y   = std::clamp(fy, 0.0f, SCREEN_H);
+                    save_file_locked();
+                }
+            }
+        }
+    }
+
+public:
+    void init_and_start_listener() {
+        poll_file();
+        ctrl_sock_ = socket(AF_INET, SOCK_DGRAM, 0);
+        if (ctrl_sock_ >= 0) {
+            int reuse = 1;
+            setsockopt(ctrl_sock_, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+            struct timeval tv{0, 200000};
+            setsockopt(ctrl_sock_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+            struct sockaddr_in addr{};
+            addr.sin_family      = AF_INET;
+            addr.sin_port        = htons(UDP_CTRL_P);
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            if (bind(ctrl_sock_, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) == 0) {
+                ctrl_started_ = true;
+                ctrl_th_ = std::thread(&ConfigController::ctrl_loop, this);
+            }
+        }
+    }
+
+    void poll_file() {
+        struct stat st{};
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (stat(AIM_CFG_PATH, &st) != 0) {
+            if (last_mtime_ == 0) {
+                save_file_locked();
+                last_mtime_ = 1;
+            }
+            return;
+        }
+        if (st.st_mtime == last_mtime_) return;
+        last_mtime_ = st.st_mtime;
+
+        std::ifstream in(AIM_CFG_PATH);
+        std::string line;
+        while (std::getline(in, line)) {
+            auto eq = line.find('=');
+            if (eq == std::string::npos) continue;
+            std::string k = line.substr(0, eq);
+            float v = std::strtof(line.substr(eq + 1).c_str(), nullptr);
+            if (k == "enabled")        cfg_.enabled   = static_cast<int>(v);
+            else if (k == "body_pad")  cfg_.body_pad  = std::clamp(v, 0.0f, 56.0f);
+            else if (k == "gain")      cfg_.gain      = std::clamp(v, 0.08f, 0.85f);
+            else if (k == "x_ratio")   cfg_.x_ratio   = std::clamp(v, 0.0f, 1.0f);
+            else if (k == "max_step")  cfg_.max_step  = v;
+            else if (k == "deadzone")  cfg_.deadzone  = v;
+            else if (k == "aim_y")     cfg_.aim_y     = v;
+            else if (k == "max_dist")  cfg_.max_dist  = v;
+            else if (k == "fire_x")    cfg_.fire_x    = v;
+            else if (k == "fire_y")    cfg_.fire_y    = v;
+            else if (k == "fire_r")    cfg_.fire_r    = v;
+            else if (k == "always_on") cfg_.always_on = static_cast<int>(v);
+        }
+    }
+
+    AimConfig snapshot() {
+        std::lock_guard<std::mutex> lk(mtx_);
+        return cfg_;
+    }
+
+    void stop() {
+        if (ctrl_sock_ >= 0) {
+            close(ctrl_sock_);
+            ctrl_sock_ = -1;
+        }
+        if (ctrl_started_ && ctrl_th_.joinable()) {
+            ctrl_th_.join();
+        }
+        ctrl_started_ = false;
+    }
+
+    ~ConfigController() { stop(); }
+};
 
 int run_find_fire() {
     int fd = open(TOUCH_DEV, O_RDONLY);
-    if (fd < 0) {
-        printf("[-] Khong mo duoc %s: %s\n", TOUCH_DEV, strerror(errno));
-        return 1;
-    }
+    if (fd < 0) return 1;
     printf("[+] Hay CHAM vao nut ban trong game (Ctrl+C de thoat)...\n");
     fflush(stdout);
 
@@ -555,9 +636,7 @@ int run_find_fire() {
             else if (ev.code == ABS_MT_POSITION_X) raw_x = ev.value;
             else if (ev.code == ABS_MT_POSITION_Y) raw_y = ev.value;
         } else if (ev.type == EV_SYN && ev.code == SYN_REPORT && down) {
-            int lx = raw_y;
-            int ly = 719 - raw_x;
-            printf("  Toa do ngang (1520x720): fire_x=%d | fire_y=%d\n", lx, ly);
+            printf("  Toa do ngang (1520x720): fire_x=%d | fire_y=%d\n", raw_y, 719 - raw_x);
             fflush(stdout);
         }
     }
@@ -567,14 +646,8 @@ int run_find_fire() {
 
 int run_uinput_test() {
     UInputTouch touch;
-    if (!touch.init()) {
-        printf("[-] Loi khoi tao /dev/uinput\n");
-        return 1;
-    }
-    printf("[+] Cho 2 giay -> vuot camera sang PHAI (+250px)...\n");
-    fflush(stdout);
+    if (!touch.init()) return 1;
     sleep(2);
-
     int start_x = 1000, start_y = 360;
     touch.touch_down(start_x, start_y);
     for (int i = 1; i <= 25; ++i) {
@@ -597,19 +670,17 @@ int run_udp_listener() {
 
     struct sockaddr_in addr{};
     addr.sin_family      = AF_INET;
-    addr.sin_port        = htons(UDP_PORT);
+    addr.sin_port        = htons(UDP_DATA_P);
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     if (bind(sock, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) < 0) {
         close(sock);
         return 1;
     }
 
-    printf("[*] Dang lang nghe UDP 127.0.0.1:%u...\n", UDP_PORT);
     char buf[2048];
     for (int i = 1; i <= 3; ++i) {
         ssize_t n = recvfrom(sock, buf, sizeof(buf) - 1, 0, nullptr, nullptr);
         if (n <= 0) {
-            printf("[-] Khong nhan duoc goi tin.\n");
             close(sock);
             return 1;
         }
@@ -649,12 +720,12 @@ int main(int argc, char **argv) {
 
     struct sockaddr_in dst{};
     dst.sin_family      = AF_INET;
-    dst.sin_port        = htons(UDP_PORT);
+    dst.sin_port        = htons(UDP_DATA_P);
     dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 
-    AimConfig aim_cfg{};
-    time_t cfg_mtime = 0;
-    load_aim_config(aim_cfg, cfg_mtime);
+    ConfigController cfg_ctrl;
+    cfg_ctrl.init_and_start_listener();
+    AimConfig aim_cfg = cfg_ctrl.snapshot();
 
     UInputTouch virt_touch;
     virt_touch.init();
@@ -675,11 +746,11 @@ int main(int argc, char **argv) {
         if (kill(pid, 0) != 0) break;
         ++tick;
 
-        // Nap lai ff_aim.cfg moi ~1 giay (60 ticks)
         if (tick % 60 == 0) {
-            load_aim_config(aim_cfg, cfg_mtime);
-            touch_mon.update_zone(aim_cfg.fire_x, aim_cfg.fire_y, aim_cfg.fire_r);
+            cfg_ctrl.poll_file();
         }
+        aim_cfg = cfg_ctrl.snapshot();
+        touch_mon.update_zone(aim_cfg.fire_x, aim_cfg.fire_y, aim_cfg.fire_r);
 
         uintptr_t matchGame = read_val<uintptr_t>(pid, statics + Offsets::CUR_MATCH_GAME);
         uintptr_t matchObj  = is_valid_ptr(matchGame) ? read_val<uintptr_t>(pid, matchGame + Offsets::M_MATCH) : 0;
@@ -690,7 +761,7 @@ int main(int argc, char **argv) {
         float vp[16]{};
 
         bool has_aim_target = false;
-        float best_fov = aim_cfg.fov;
+        float best_dist = aim_cfg.max_dist;
         float aim_dx = 0.0f, aim_dy = 0.0f;
 
         if (is_valid_ptr(localPlr) &&
@@ -728,28 +799,36 @@ int main(int argc, char **argv) {
                 t.is_bot = read_val<uint8_t>(pid, p + Offsets::PLR_IS_BOT) != 0 ? 1 : 0;
                 visible.push_back(t);
 
-                // Chon muc tieu gan tam ngam nhat trong vong FOV
-                float target_y = h2.y + box_h * aim_cfg.aim_y;
-                float dx = h2.x - CENTER_X;
-                float dy = target_y - CENTER_Y;
-                float fov_d = std::hypot(dx, dy);
-                if (fov_d < best_fov) {
-                    best_fov = fov_d;
-                    aim_dx = dx;
-                    aim_dy = dy;
+                // Chi kich hoat vuot len dau khi tam ngam da ke TRUNG THAN dich (+ bien dem nho)
+                float half_w = std::max(8.0f, box_h * 0.28f) + aim_cfg.body_pad;
+                float top_y  = h2.y - 14.0f - aim_cfg.body_pad * 0.5f;
+                float bot_y  = f2.y + 10.0f;
+
+                bool on_body = (t.dist <= aim_cfg.max_dist) &&
+                               (std::fabs(h2.x - CENTER_X) <= half_w) &&
+                               (CENTER_Y >= top_y && CENTER_Y <= bot_y);
+
+                // Uu tien muc tieu GAN NHAT neu co 2 dich dung trung duong ngam
+                if (on_body && t.dist < best_dist) {
+                    best_dist = t.dist;
+                    float target_y = h2.y + box_h * aim_cfg.aim_y;
+                    aim_dx = h2.x - CENTER_X;
+                    aim_dy = target_y - CENTER_Y;
                     has_aim_target = true;
                 }
             }
         }
 
-        // Xu ly keo tam muot o 60Hz khi dang giu nut ban
         bool want_aim = (aim_cfg.enabled != 0) && virt_touch.is_ready() &&
                         (aim_cfg.always_on != 0 || touch_mon.is_firing());
 
+        int aim_active_flag = 0;
         if (want_aim && has_aim_target) {
+            aim_active_flag = 1;
             float err = std::hypot(aim_dx, aim_dy);
             if (err > aim_cfg.deadzone) {
-                float sx = std::clamp(aim_dx * aim_cfg.gain, -aim_cfg.max_step, aim_cfg.max_step);
+                // Vuot doc len dau ro net, giu ngang nhe (x_ratio=0.6) de khong khoa cung camera
+                float sx = std::clamp(aim_dx * (aim_cfg.gain * aim_cfg.x_ratio), -aim_cfg.max_step, aim_cfg.max_step);
                 float sy = std::clamp(aim_dy * aim_cfg.gain, -aim_cfg.max_step, aim_cfg.max_step);
                 virt_touch.nudge(sx, sy);
             }
@@ -757,7 +836,6 @@ int main(int argc, char **argv) {
             virt_touch.touch_up();
         }
 
-        // Gui UDP cho FFOverlay moi 2 ticks (~30 FPS) de giu app nhe & khong vang
         if (tick % 2 == 0) {
             if (visible.size() > 1) {
                 std::sort(visible.begin(), visible.end(),
@@ -766,7 +844,8 @@ int main(int argc, char **argv) {
                           });
             }
             size_t send_n = std::min(visible.size(), MAX_SEND);
-            int len = snprintf(packet, sizeof(packet), "F,%.0f,%.0f,%zu\n", SCREEN_W, SCREEN_H, send_n);
+            int len = snprintf(packet, sizeof(packet), "F,%.0f,%.0f,%zu,%d\n",
+                               SCREEN_W, SCREEN_H, send_n, aim_active_flag);
             for (size_t i = 0; i < send_n; ++i) {
                 const auto &t = visible[i];
                 if (len >= static_cast<int>(sizeof(packet)) - 64) break;
@@ -778,9 +857,10 @@ int main(int argc, char **argv) {
                    reinterpret_cast<struct sockaddr *>(&dst), sizeof(dst));
         }
 
-        usleep(16000); // ~60Hz
+        usleep(16000);
     }
 
+    cfg_ctrl.stop();
     touch_mon.stop();
     virt_touch.destroy();
     close(sock);
