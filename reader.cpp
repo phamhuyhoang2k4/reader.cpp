@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <dirent.h>
 #include <fcntl.h>
 #include <fstream>
@@ -22,6 +23,7 @@
 #include <sys/uio.h>
 #include <thread>
 #include <unistd.h>
+#include <unordered_map>
 #include <vector>
 
 namespace Offsets {
@@ -76,32 +78,48 @@ struct DictEntry24 {
 };
 static_assert(sizeof(DictEntry24) == 24, "DictEntry24 must be 24 bytes");
 
+struct PlayerTrack {
+    Vec3 last_pos{};
+    Vec3 vel{};
+    double last_ts = 0.0;
+};
+
 struct OverlayTarget {
     uintptr_t ptr;
     float head_x;
     float head_y;
     float feet_y;
     float box_h;
+    float aim_x; // Toa do dau da cong bu don dau theo van toc 3D
+    float aim_y;
     float dist;
     int is_bot;
 };
 
 struct AimConfig {
     int enabled      = 1;
-    float fov        = 160.0f; // Gioi han theo doi sau khi da khoa than
-    float body_pad   = 22.0f;  // Do mo rong mep hop than de de bat tam (px)
-    float gain       = 0.28f;  // Luc vuot len dau moi khung
-    float max_step   = 28.0f;
-    float deadzone   = 6.0f;
-    float aim_y      = 0.08f;  // 0.08 = vung dau
-    float fire_x     = 1251.0f;// Toa do nut ban thuc te tu --find-fire
+    float fov        = 180.0f; // Vung giu khoa khi dich chay ngang nhanh
+    float body_pad   = 24.0f;  // Do mo rong mep hop than de bat tam khi bam ban
+    float gain_x     = 0.40f;  // Luc bám ngang theo huong chay
+    float gain_y     = 0.54f;  // Luc keo doc len dau (manh hon de pha dinh nguc)
+    float min_step   = 2.2f;   // Buoc day toi thieu de khong bi game nuot cam ung nho
+    float max_step   = 48.0f;  // Buoc vuot toi da moi chu ky 8ms
+    float lead_sec   = 0.065f; // Thoi gian don dau muc tieu di chuyen (65ms)
+    float aim_y      = 0.06f;  // 0.06 = sat vung dau
+    float fire_x     = 1251.0f;
     float fire_y     = 506.0f;
-    float fire_r     = 90.0f;  // Ban kinh nut ban gon de khong dinh vung xoay camera
+    float fire_r     = 90.0f;
     int always_on    = 0;
 };
 
 static volatile sig_atomic_t g_running = 1;
 static void handle_sigint(int) { g_running = 0; }
+
+static double now_monotonic_sec() {
+    struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<double>(ts.tv_sec) + static_cast<double>(ts.tv_nsec) * 1e-9;
+}
 
 static uintptr_t untag_ptr(uintptr_t addr) {
     return addr & 0x00FFFFFFFFFFFFFFULL;
@@ -271,12 +289,49 @@ bool world_to_screen(const float m[16], const Vec3 &p, Vec2 &out) {
     return std::isfinite(out.x) && std::isfinite(out.y);
 }
 
+// Cap nhat va loc muot van toc 3D cua tung dich de tinh diem don dau
+Vec3 update_velocity(std::unordered_map<uintptr_t, PlayerTrack> &tracks,
+                     uintptr_t ptr, const Vec3 &pos, double now_sec) {
+    auto it = tracks.find(ptr);
+    if (it == tracks.end()) {
+        tracks[ptr] = { pos, {0.0f, 0.0f, 0.0f}, now_sec };
+        return {0.0f, 0.0f, 0.0f};
+    }
+
+    PlayerTrack &tr = it->second;
+    double dt = now_sec - tr.last_ts;
+    if (dt >= 0.004 && dt <= 0.25) {
+        float inv_dt = static_cast<float>(1.0 / dt);
+        Vec3 inst = {
+            (pos.x - tr.last_pos.x) * inv_dt,
+            (pos.y - tr.last_pos.y) * inv_dt,
+            (pos.z - tr.last_pos.z) * inv_dt
+        };
+        float speed = std::sqrt(inst.x * inst.x + inst.y * inst.y + inst.z * inst.z);
+        if (speed > 14.0f) {
+            // Loai bo nhay toa do bat thuong (dich chuyen tuc thoi / hoi sinh)
+            tr.vel = {0.0f, 0.0f, 0.0f};
+        } else {
+            constexpr float alpha = 0.45f;
+            tr.vel.x = tr.vel.x * (1.0f - alpha) + inst.x * alpha;
+            tr.vel.y = tr.vel.y * (1.0f - alpha) + inst.y * alpha;
+            tr.vel.z = tr.vel.z * (1.0f - alpha) + inst.z * alpha;
+        }
+    } else if (dt > 0.25) {
+        tr.vel = {0.0f, 0.0f, 0.0f};
+    }
+
+    tr.last_pos = pos;
+    tr.last_ts  = now_sec;
+    return tr.vel;
+}
+
 class UInputTouch {
     int fd_ = -1;
     int tracking_id_ = 100;
     bool active_ = false;
     float cur_x_ = 980.0f;
-    float cur_y_ = 360.0f;
+    float cur_y_ = 460.0f; // Dat neo thap hon tam de co 340px khoang keo len dau
 
     void emit(uint16_t type, uint16_t code, int32_t val) {
         struct input_event ev{};
@@ -363,15 +418,15 @@ public:
         emit(EV_SYN, SYN_REPORT, 0);
     }
 
-    // Giu ngon cam ung ao nam gon o nua phai (x: 780..1200) de khong bao gio dung joystick trai
+    // Giu ngon ao o nua phai (x: 780..1200, y: 100..620) de khong dung joystick trai
     void nudge(float step_x, float step_y) {
         if (fd_ < 0) return;
         if (!active_) {
-            touch_down(980, 360);
+            touch_down(980, 460);
         }
         float nx = cur_x_ + step_x;
         float ny = cur_y_ + step_y;
-        if (nx < 780.0f || nx > 1200.0f || ny < 120.0f || ny > 580.0f) {
+        if (nx < 780.0f || nx > 1200.0f || ny < 100.0f || ny > 620.0f) {
             touch_up();
             return;
         }
@@ -425,14 +480,13 @@ class TouchMonitor {
             ssize_t n = read(fd_, &ev, sizeof(ev));
             if (n != static_cast<ssize_t>(sizeof(ev))) {
                 if (errno == EAGAIN || errno == EINTR) {
-                    usleep(4000);
+                    usleep(2000);
                     continue;
                 }
                 break;
             }
 
             if (ev.type == EV_KEY && ev.code == BTN_TOUCH && ev.value == 0) {
-                // Tat ca ngon tay da nhac khoi man hinh -> xoa sach trang thai tranh dinh co ban
                 for (int i = 0; i < 10; ++i) {
                     slots[i].down = false;
                     slots[i].just_down = false;
@@ -444,9 +498,7 @@ class TouchMonitor {
                     if (ev.value >= 0 && ev.value < 10) cur_slot = ev.value;
                 } else if (ev.code == ABS_MT_TRACKING_ID) {
                     if (ev.value >= 0) {
-                        if (!slots[cur_slot].down) {
-                            slots[cur_slot].just_down = true;
-                        }
+                        if (!slots[cur_slot].down) slots[cur_slot].just_down = true;
                         slots[cur_slot].down = true;
                     } else {
                         slots[cur_slot].down = false;
@@ -467,7 +519,6 @@ class TouchMonitor {
                 bool hit = false;
                 for (int i = 0; i < 10; ++i) {
                     if (!slots[i].down) continue;
-                    // Chi danh dau la ngon ban neu diem cham ban dau roi dung trong vong nut ban
                     if (slots[i].just_down) {
                         float lx = static_cast<float>(slots[i].raw_y);
                         float ly = static_cast<float>(719 - slots[i].raw_x);
@@ -476,9 +527,7 @@ class TouchMonitor {
                         slots[i].is_fire_finger = (dx * dx + dy * dy <= fr2);
                         slots[i].just_down = false;
                     }
-                    if (slots[i].is_fire_finger) {
-                        hit = true;
-                    }
+                    if (slots[i].is_fire_finger) hit = true;
                 }
                 firing_.store(hit);
             }
@@ -507,9 +556,7 @@ public:
             close(fd_);
             fd_ = -1;
         }
-        if (started_ && th_.joinable()) {
-            th_.join();
-        }
+        if (started_ && th_.joinable()) th_.join();
         started_ = false;
     }
 
@@ -530,9 +577,11 @@ class ConfigController {
             out << "enabled=" << cfg_.enabled << "\n"
                 << "fov=" << cfg_.fov << "\n"
                 << "body_pad=" << cfg_.body_pad << "\n"
-                << "gain=" << cfg_.gain << "\n"
+                << "gain_x=" << cfg_.gain_x << "\n"
+                << "gain_y=" << cfg_.gain_y << "\n"
+                << "min_step=" << cfg_.min_step << "\n"
                 << "max_step=" << cfg_.max_step << "\n"
-                << "deadzone=" << cfg_.deadzone << "\n"
+                << "lead_sec=" << cfg_.lead_sec << "\n"
                 << "aim_y=" << cfg_.aim_y << "\n"
                 << "fire_x=" << cfg_.fire_x << "\n"
                 << "fire_y=" << cfg_.fire_y << "\n"
@@ -554,12 +603,14 @@ class ConfigController {
             buf[n] = '\0';
             if (std::strncmp(buf, "CFG,", 4) == 0) {
                 int en = 1;
-                float fv = 160.0f, gn = 0.28f, ay = 0.08f, fx = 1251.0f, fy = 506.0f;
+                float fv = 180.0f, gn = 0.40f, ay = 0.06f, fx = 1251.0f, fy = 506.0f;
                 if (std::sscanf(buf + 4, "%d,%f,%f,%f,%f,%f", &en, &fv, &gn, &ay, &fx, &fy) == 6) {
                     std::lock_guard<std::mutex> lk(mtx_);
                     cfg_.enabled = en ? 1 : 0;
                     cfg_.fov     = std::clamp(fv, 40.0f, 500.0f);
-                    cfg_.gain    = std::clamp(gn, 0.05f, 0.85f);
+                    // Nhan gain tu APK va tu dong tang luc keo doc (gain_y) len 1.35x de pha dinh nguc
+                    cfg_.gain_x  = std::clamp(gn, 0.08f, 0.90f);
+                    cfg_.gain_y  = std::clamp(gn * 1.35f, 0.12f, 1.15f);
                     cfg_.aim_y   = std::clamp(ay, 0.0f, 0.7f);
                     cfg_.fire_x  = std::clamp(fx, 0.0f, SCREEN_W);
                     cfg_.fire_y  = std::clamp(fy, 0.0f, SCREEN_H);
@@ -613,9 +664,12 @@ public:
             if (k == "enabled")        cfg_.enabled   = static_cast<int>(v);
             else if (k == "fov")       cfg_.fov       = v;
             else if (k == "body_pad")  cfg_.body_pad  = v;
-            else if (k == "gain")      cfg_.gain      = v;
+            else if (k == "gain")      { cfg_.gain_x = v; cfg_.gain_y = v * 1.35f; }
+            else if (k == "gain_x")    cfg_.gain_x    = v;
+            else if (k == "gain_y")    cfg_.gain_y    = v;
+            else if (k == "min_step")  cfg_.min_step  = v;
             else if (k == "max_step")  cfg_.max_step  = v;
-            else if (k == "deadzone")  cfg_.deadzone  = v;
+            else if (k == "lead_sec")  cfg_.lead_sec  = v;
             else if (k == "aim_y")     cfg_.aim_y     = v;
             else if (k == "fire_x")    cfg_.fire_x    = v;
             else if (k == "fire_y")    cfg_.fire_y    = v;
@@ -634,9 +688,7 @@ public:
             close(ctrl_sock_);
             ctrl_sock_ = -1;
         }
-        if (ctrl_started_ && ctrl_th_.joinable()) {
-            ctrl_th_.join();
-        }
+        if (ctrl_started_ && ctrl_th_.joinable()) ctrl_th_.join();
         ctrl_started_ = false;
     }
 
@@ -645,10 +697,7 @@ public:
 
 int run_find_fire() {
     int fd = open(TOUCH_DEV, O_RDONLY);
-    if (fd < 0) {
-        printf("[-] Khong mo duoc %s: %s\n", TOUCH_DEV, strerror(errno));
-        return 1;
-    }
+    if (fd < 0) return 1;
     printf("[+] Hay CHAM dung vao nut ban trong game (Ctrl+C de thoat)...\n");
     fflush(stdout);
 
@@ -673,11 +722,11 @@ int run_uinput_test() {
     UInputTouch touch;
     if (!touch.init()) return 1;
     sleep(2);
-    int start_x = 980, start_y = 360;
+    int start_x = 980, start_y = 460;
     touch.touch_down(start_x, start_y);
     for (int i = 1; i <= 25; ++i) {
         touch.touch_move(start_x + i * 10, start_y);
-        usleep(16000);
+        usleep(8000);
     }
     touch.touch_up();
     sleep(1);
@@ -762,6 +811,7 @@ int main(int argc, char **argv) {
     char packet[1024];
     std::vector<uintptr_t> raw_players;
     std::vector<OverlayTarget> visible;
+    std::unordered_map<uintptr_t, PlayerTrack> vel_tracks;
     raw_players.reserve(64);
     visible.reserve(32);
 
@@ -772,8 +822,15 @@ int main(int argc, char **argv) {
         if (kill(pid, 0) != 0) break;
         ++tick;
 
-        if (tick % 60 == 0) {
+        double now_sec = now_monotonic_sec();
+
+        if (tick % 120 == 0) {
             cfg_ctrl.poll_file();
+            // Don rac cac muc tieu khong con xuat hien qua 1.5 giay
+            for (auto it = vel_tracks.begin(); it != vel_tracks.end(); ) {
+                if (now_sec - it->second.last_ts > 1.5) it = vel_tracks.erase(it);
+                else ++it;
+            }
         }
         aim_cfg = cfg_ctrl.snapshot();
         touch_mon.update_zone(aim_cfg.fire_x, aim_cfg.fire_y, aim_cfg.fire_r);
@@ -803,6 +860,8 @@ int main(int argc, char **argv) {
 
                 Vec3 feet_3d{};
                 if (!get_player_world_pos(pid, p, feet_3d)) continue;
+
+                Vec3 vel = update_velocity(vel_tracks, p, feet_3d, now_sec);
                 Vec3 head_3d = { feet_3d.x, feet_3d.y + 1.65f, feet_3d.z };
 
                 Vec2 f2{}, h2{};
@@ -813,19 +872,30 @@ int main(int argc, char **argv) {
                 if (h2.x < -60.0f || h2.x > SCREEN_W + 60.0f) continue;
                 if (f2.y < -60.0f || h2.y > SCREEN_H + 60.0f) continue;
 
+                // Tinh diem dau don truoc theo van toc 3D (giam he so truc Y de tranh nhay vo)
+                float lead = aim_cfg.lead_sec;
+                Vec3 pred_head_3d = {
+                    head_3d.x + vel.x * lead,
+                    head_3d.y + vel.y * (lead * 0.45f),
+                    head_3d.z + vel.z * lead
+                };
+                Vec2 pred_h2 = h2;
+                world_to_screen(vp, pred_head_3d, pred_h2);
+
                 OverlayTarget t{};
                 t.ptr    = p;
                 t.head_x = h2.x;
                 t.head_y = h2.y;
                 t.feet_y = f2.y;
                 t.box_h  = box_h;
+                t.aim_x  = pred_h2.x;
+                t.aim_y  = pred_h2.y + box_h * aim_cfg.aim_y;
                 t.dist   = vec3_dist(my_pos, feet_3d);
                 t.is_bot = read_val<uint8_t>(pid, p + Offsets::PLR_IS_BOT) != 0 ? 1 : 0;
                 visible.push_back(t);
             }
         }
 
-        // Chi xu ly keo len dau khi dang giu nut ban
         bool want_aim = (aim_cfg.enabled != 0) && virt_touch.is_ready() &&
                         (aim_cfg.always_on != 0 || touch_mon.is_firing());
 
@@ -833,12 +903,10 @@ int main(int argc, char **argv) {
         if (want_aim) {
             const OverlayTarget *chosen = nullptr;
 
-            // 1. Neu da khoa muc tieu trong loat ban nay, tiep tuc bam muc tieu do len dau
             if (locked_plr != 0) {
                 for (const auto &t : visible) {
                     if (t.ptr == locked_plr) {
-                        float ty = t.head_y + t.box_h * aim_cfg.aim_y;
-                        if (std::hypot(t.head_x - CENTER_X, ty - CENTER_Y) <= aim_cfg.fov) {
+                        if (std::hypot(t.aim_x - CENTER_X, t.aim_y - CENTER_Y) <= aim_cfg.fov) {
                             chosen = &t;
                         }
                         break;
@@ -847,11 +915,11 @@ int main(int argc, char **argv) {
                 if (!chosen) locked_plr = 0;
             }
 
-            // 2. Neu chua khoa, CHI khoa khi tam sung dang nam TREN THAN dich (Body Gate)
+            // Chi khoa khi tam sung dang nam TREN THAN dich (Body Gate)
             if (!chosen) {
                 float best_body_err = 99999.0f;
                 for (const auto &t : visible) {
-                    float half_w = std::max(14.0f, t.box_h * 0.30f) + aim_cfg.body_pad;
+                    float half_w = std::max(14.0f, t.box_h * 0.32f) + aim_cfg.body_pad;
                     bool on_body = (std::fabs(t.head_x - CENTER_X) <= half_w) &&
                                    (CENTER_Y >= t.head_y - aim_cfg.body_pad) &&
                                    (CENTER_Y <= t.feet_y + aim_cfg.body_pad);
@@ -869,12 +937,27 @@ int main(int argc, char **argv) {
 
             if (chosen) {
                 aim_active_flag = 1;
-                float target_y = chosen->head_y + chosen->box_h * aim_cfg.aim_y;
-                float dx = chosen->head_x - CENTER_X;
-                float dy = target_y - CENTER_Y;
-                if (std::hypot(dx, dy) > aim_cfg.deadzone) {
-                    float sx = std::clamp(dx * aim_cfg.gain, -aim_cfg.max_step, aim_cfg.max_step);
-                    float sy = std::clamp(dy * aim_cfg.gain, -aim_cfg.max_step, aim_cfg.max_step);
+                float dx = chosen->aim_x - CENTER_X;
+                float dy = chosen->aim_y - CENTER_Y;
+                float err = std::hypot(dx, dy);
+
+                // Deadzone tu co theo kich thuoc muc tieu (1.8px o xa .. 4.5px o gan)
+                float eff_deadzone = std::clamp(chosen->box_h * 0.04f, 1.8f, 4.5f);
+                if (err > eff_deadzone) {
+                    float sx = dx * aim_cfg.gain_x;
+                    // Keo len dau (dy < 0) dung gain_y manh hon de pha dinh nguc
+                    float sy = dy * (dy < 0.0f ? aim_cfg.gain_y : aim_cfg.gain_x);
+
+                    float step_len = std::hypot(sx, sy);
+                    float floor_step = std::min(aim_cfg.min_step, err * 0.75f);
+                    if (step_len > 0.001f && step_len < floor_step) {
+                        float scale = floor_step / step_len;
+                        sx *= scale;
+                        sy *= scale;
+                    }
+
+                    sx = std::clamp(sx, -aim_cfg.max_step, aim_cfg.max_step);
+                    sy = std::clamp(sy, -aim_cfg.max_step, aim_cfg.max_step);
                     virt_touch.nudge(sx, sy);
                 }
             } else if (virt_touch.is_active()) {
@@ -887,7 +970,8 @@ int main(int argc, char **argv) {
             }
         }
 
-        if (tick % 2 == 0) {
+        // Giu nguyen nhip gui UDP ~30 FPS (moi 4 ticks o 120Hz) de FFOverlay nhe & khong vang
+        if (tick % 4 == 0) {
             if (visible.size() > 1) {
                 std::sort(visible.begin(), visible.end(),
                           [](const OverlayTarget &a, const OverlayTarget &b) {
@@ -908,7 +992,7 @@ int main(int argc, char **argv) {
                    reinterpret_cast<struct sockaddr *>(&dst), sizeof(dst));
         }
 
-        usleep(16000);
+        usleep(8000); // ~120Hz
     }
 
     cfg_ctrl.stop();
