@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -10,6 +11,18 @@
 #include <sys/uio.h>
 #include <unistd.h>
 #include <vector>
+
+struct Vec3 {
+    float x, y, z;
+};
+
+struct DictEntry24 {
+    int32_t hashCode;
+    int32_t next;
+    uint64_t key;
+    uintptr_t value;
+};
+static_assert(sizeof(DictEntry24) == 24, "DictEntry24 must be 24 bytes");
 
 static uintptr_t untag_ptr(uintptr_t addr) {
     return addr & 0x00FFFFFFFFFFFFFFULL;
@@ -39,7 +52,6 @@ T read_val(pid_t pid, uintptr_t addr) {
     return val;
 }
 
-// Doc chuoi Il2CppString (UTF-16LE): length o +0x10, ky tu bat dau o +0x14
 std::string read_il2cpp_string(pid_t pid, uintptr_t str_ptr) {
     if (untag_ptr(str_ptr) < 0x10000) return "";
     int32_t len = read_val<int32_t>(pid, str_ptr + 0x10);
@@ -91,13 +103,9 @@ uintptr_t find_module_base(pid_t pid, const char *mod_name) {
         if (sscanf(line.c_str(), "%lx-%lx %7s %lx", &start, &end, perms, &offset) != 4) continue;
 
         if (fallback == 0) fallback = static_cast<uintptr_t>(start);
-
-        // Luu phan doan header ELF (r--p, offset 0) gan nhat
         if (perms[0] == 'r' && perms[2] != 'x' && offset == 0) {
             last_ro_zero = static_cast<uintptr_t>(start);
         }
-
-        // Gap phan doan ma thuc thi (r-xp) -> phan doan r--p ngay truoc no la base thuc
         if (perms[0] == 'r' && perms[2] == 'x') {
             if (offset == 0) return static_cast<uintptr_t>(start);
             if (last_ro_zero != 0) return last_ro_zero;
@@ -105,132 +113,144 @@ uintptr_t find_module_base(pid_t pid, const char *mod_name) {
     }
     return fallback;
 }
-void probe_match_data(pid_t pid, uintptr_t il2cpp_base) {
-    constexpr uintptr_t RVA_GAMEFACADE_GOT = 0xA72E4E0;
 
-    // Giai tham chieu GOT -> Il2CppClass* -> static_fields (+0xB8)
-    uintptr_t slot_val = read_val<uintptr_t>(pid, il2cpp_base + RVA_GAMEFACADE_GOT);
-    uintptr_t cls_ptr  = read_val<uintptr_t>(pid, slot_val);
-    uintptr_t statics  = read_val<uintptr_t>(pid, cls_ptr + 0xB8);
+static bool is_valid_vec3(const Vec3 &v) {
+    if (!std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z)) return false;
+    if (std::fabs(v.x) > 10000.0f || std::fabs(v.y) > 10000.0f || std::fabs(v.z) > 10000.0f) return false;
+    return (v.x * v.x + v.y * v.y + v.z * v.z) > 0.01f;
+}
 
-    // Du phong neu slot_val da tro thang vao Il2CppClass* (khong qua GOT)
-    if (untag_ptr(statics) < 0x10000 && untag_ptr(slot_val) >= 0x10000) {
-        uintptr_t alt_statics = read_val<uintptr_t>(pid, slot_val + 0xB8);
-        if (untag_ptr(alt_statics) >= 0x10000) {
-            cls_ptr = slot_val;
-            statics = alt_statics;
-            printf("[*] Dung che do tro thang (khong qua GOT)\n");
-        }
+static float vec3_dist(const Vec3 &a, const Vec3 &b) {
+    float dx = a.x - b.x;
+    float dy = a.y - b.y;
+    float dz = a.z - b.z;
+    return std::sqrt(dx * dx + dy * dy + dz * dz);
+}
+
+std::vector<uintptr_t> get_players(pid_t pid, uintptr_t matchObj, uintptr_t local_klass) {
+    std::vector<uintptr_t> players;
+    uintptr_t dict = read_val<uintptr_t>(pid, matchObj + 0x148);
+    if (untag_ptr(dict) < 0x10000) return players;
+
+    uintptr_t entries = read_val<uintptr_t>(pid, dict + 0x18);
+    int32_t count     = read_val<int32_t>(pid, dict + 0x20);
+    if (untag_ptr(entries) < 0x10000 || count <= 0 || count > 250) return players;
+
+    int32_t max_len = read_val<int32_t>(pid, entries + 0x18);
+    if (max_len > 0 && count > max_len) count = max_len;
+
+    std::vector<DictEntry24> buf(static_cast<size_t>(count));
+    if (!read_mem(pid, entries + 0x20, buf.data(), buf.size() * sizeof(DictEntry24))) return players;
+
+    for (const auto &e : buf) {
+        if (e.hashCode < 0) continue;
+        uintptr_t p = untag_ptr(e.value);
+        if (p < 0x10000000ULL) continue;
+        if (local_klass >= 0x10000 && untag_ptr(read_val<uintptr_t>(pid, p)) != local_klass) continue;
+        players.push_back(p);
     }
-
-    uintptr_t curGame   = read_val<uintptr_t>(pid, statics + 0x0); // BaseGame CurrentGame
-    uintptr_t matchGame = read_val<uintptr_t>(pid, statics + 0x8); // MatchGame CurrentMatchGame
-    if (untag_ptr(matchGame) < 0x10000) matchGame = curGame;
-
-    uintptr_t matchObj = read_val<uintptr_t>(pid, matchGame + 0x90); // JMAGGLCNGIG m_Match
-    uintptr_t localPlr = read_val<uintptr_t>(pid, matchObj + 0xD8);  // Player MHJCLOPOBAA
-
-    printf("[+] slot=0x%lx | cls=0x%lx | statics=0x%lx\n",
-           (unsigned long)slot_val, (unsigned long)cls_ptr, (unsigned long)statics);
-    printf("[+] CurrentGame=0x%lx | MatchGame=0x%lx | m_Match=0x%lx\n",
-           (unsigned long)curGame, (unsigned long)matchGame, (unsigned long)matchObj);
-    printf("[+] LocalPlayer=0x%lx\n", (unsigned long)localPlr);
-
-    if (untag_ptr(localPlr) < 0x10000) {
-        printf("[-] LocalPlayer dang bang 0. Hay dam bao ban da vao Khu Huan Luyen (khong o sanh)!\n");
-        return;
-    }
-
-    uintptr_t local_klass = untag_ptr(read_val<uintptr_t>(pid, localPlr));
-    bool is_dead          = read_val<uint8_t>(pid, localPlr + 0x7C) != 0;
-    int32_t team          = read_val<int32_t>(pid, localPlr + 0x430);
-    uintptr_t name_ptr    = read_val<uintptr_t>(pid, localPlr + 0x498);
-    bool is_bot           = read_val<uint8_t>(pid, localPlr + 0x4A0) != 0;
-    std::string nick      = read_il2cpp_string(pid, name_ptr);
-
-    printf("[+] LocalPlayer -> Nick='%s' | Team=%d | IsDead=%d | Bot=%d | Klass=0x%lx\n",
-           nick.c_str(), team, is_dead ? 1 : 0, is_bot ? 1 : 0, (unsigned long)local_klass);
-
-    // Danh sach cac offset Dictionary`2 trong lop JMAGGLCNGIG (m_Match)
-    const uintptr_t dict_offsets[] = {
-        0x98, 0xB8,
-        0x118, 0x120, 0x128, 0x130, 0x138, 0x140, 0x148, 0x150,
-        0x168, 0x170, 0x178, 0x180, 0x188, 0x190, 0x198, 0x1A0, 0x1A8
-    };
-
-    printf("\n[*] Dang quet cac Dictionary trong m_Match...\n");
-    uintptr_t local_clean = untag_ptr(localPlr);
-
-    for (uintptr_t off : dict_offsets) {
-        uintptr_t dict = read_val<uintptr_t>(pid, matchObj + off);
-        if (untag_ptr(dict) < 0x10000) continue;
-
-        uintptr_t entries = read_val<uintptr_t>(pid, dict + 0x18);
-        int32_t count     = read_val<int32_t>(pid, dict + 0x20);
-        if (untag_ptr(entries) < 0x10000 || count <= 0 || count > 250) continue;
-
-        size_t scan_bytes = std::min<size_t>(static_cast<size_t>(count) * 48 + 128, 8192);
-        std::vector<uint8_t> raw(scan_bytes);
-        if (!read_mem(pid, entries + 0x20, raw.data(), raw.size())) continue;
-
-        int local_at = -1;
-        std::vector<int> player_positions;
-        std::vector<uintptr_t> player_ptrs;
-
-        for (size_t i = 0; i + 8 <= raw.size(); i += 8) {
-            uintptr_t val = untag_ptr(*reinterpret_cast<uintptr_t *>(raw.data() + i));
-            if (val < 0x10000000ULL || (val & 0x7) != 0) continue;
-            if (val == local_clean) {
-                local_at = static_cast<int>(i);
-            }
-            if (local_klass >= 0x10000) {
-                uintptr_t k = untag_ptr(read_val<uintptr_t>(pid, val));
-                if (k == local_klass) {
-                    player_positions.push_back(static_cast<int>(i));
-                    player_ptrs.push_back(val);
-                }
-            }
-        }
-
-        printf("  m_Match + 0x%03lx -> count=%3d | LocalPlayer: %-3s (off=%4d) | cung Klass: %zu\n",
-               (unsigned long)off, count, (local_at >= 0 ? "CO" : "khong"),
-               local_at, player_positions.size());
-
-        // Neu tim thay danh sach Player, in vi tri 5 phan tu dau de tinh chinh xac stride
-        if (local_at >= 0 || player_positions.size() >= 2) {
-            size_t show = std::min<size_t>(player_positions.size(), 5);
-            for (size_t j = 0; j < show; ++j) {
-                uintptr_t p = player_ptrs[j];
-                std::string pn = read_il2cpp_string(pid, read_val<uintptr_t>(pid, p + 0x498));
-                int32_t pt     = read_val<int32_t>(pid, p + 0x430);
-                int pd         = read_val<uint8_t>(pid, p + 0x7C) != 0 ? 1 : 0;
-                int pb         = read_val<uint8_t>(pid, p + 0x4A0) != 0 ? 1 : 0;
-                int diff       = (j > 0) ? (player_positions[j] - player_positions[j - 1]) : 0;
-                printf("      [%zu] byte=%4d (+%2d) | ptr=0x%lx | Nick='%s' | Team=%d | Dead=%d | Bot=%d\n",
-                       j, player_positions[j], diff, (unsigned long)p, pn.c_str(), pt, pd, pb);
-            }
-        }
-    }
+    return players;
 }
 
 int main() {
     pid_t pid = find_pid("com.dts.freefireth");
     if (pid <= 0) {
-        printf("[-] Khong tim thay tien trinh com.dts.freefireth (hay mo game truoc)\n");
+        printf("[-] Khong tim thay tien trinh com.dts.freefireth\n");
         return 1;
     }
 
     uintptr_t base = find_module_base(pid, "libil2cpp.so");
-    printf("[+] PID = %d | libil2cpp.so base = 0x%lx\n", pid, static_cast<unsigned long>(base));
-    if (base == 0) return 1;
-
     uint32_t magic = 0;
-    if (!read_mem(pid, base, &magic, sizeof(magic), true) || magic != 0x464C457F) {
-        printf("[-] Loi doc ELF Magic: 0x%08X\n", magic);
+    if (base == 0 || !read_mem(pid, base, &magic, sizeof(magic), true) || magic != 0x464C457F) {
+        printf("[-] Loi doc ELF Magic\n");
         return 1;
     }
-    printf("[+] ELF Magic = 0x%08X (CHUAN)\n\n", magic);
 
-    probe_match_data(pid, base);
+    // Chuoi con tro da xac thuc o Moc 2.2
+    uintptr_t slot      = read_val<uintptr_t>(pid, base + 0xA72E4E0);
+    uintptr_t cls       = read_val<uintptr_t>(pid, slot);
+    uintptr_t statics   = read_val<uintptr_t>(pid, cls + 0xB8);
+    uintptr_t matchGame = read_val<uintptr_t>(pid, statics + 0x8);
+    uintptr_t matchObj  = read_val<uintptr_t>(pid, matchGame + 0x90);
+    uintptr_t localPlr  = untag_ptr(read_val<uintptr_t>(pid, matchObj + 0xD8));
+
+    if (localPlr < 0x10000) {
+        printf("[-] LocalPlayer=0. Hay vao Khu Huan Luyen truoc.\n");
+        return 1;
+    }
+
+    uintptr_t local_klass = untag_ptr(read_val<uintptr_t>(pid, localPlr));
+    auto players = get_players(pid, matchObj, local_klass);
+
+    printf("[+] Tim thay %zu nguoi choi tu m_Match + 0x148:\n", players.size());
+    std::vector<uintptr_t> others;
+    for (size_t i = 0; i < players.size(); ++i) {
+        uintptr_t p = players[i];
+        std::string nick = read_il2cpp_string(pid, read_val<uintptr_t>(pid, p + 0x498));
+        int32_t team = read_val<int32_t>(pid, p + 0x430);
+        int dead     = read_val<uint8_t>(pid, p + 0x7C) != 0 ? 1 : 0;
+        int bot      = read_val<uint8_t>(pid, p + 0x4A0) != 0 ? 1 : 0;
+        bool is_me   = (p == localPlr);
+        if (!is_me && !dead) others.push_back(p);
+        printf("  [%2zu] %s 0x%lx | Nick='%s' | Team=%d | Dead=%d | Bot=%d\n",
+               i, is_me ? "[ME] " : "     ", (unsigned long)p, nick.c_str(), team, dead, bot);
+    }
+
+    // Kiem tra nhanh con tro Transform / HeadNode cua LocalPlayer cho Chang 3
+    uintptr_t cached_ptr = read_val<uintptr_t>(pid, localPlr + 0x10);
+    uintptr_t head_node  = read_val<uintptr_t>(pid, localPlr + 0xA00);
+    uintptr_t tf_ae0     = read_val<uintptr_t>(pid, localPlr + 0xAE0);
+    printf("\n[*] Ptr check: +0x10(m_CachedPtr)=0x%lx | +0xA00(HeadNode)=0x%lx | +0xAE0(TF)=0x%lx\n",
+           (unsigned long)cached_ptr, (unsigned long)head_node, (unsigned long)tf_ae0);
+
+    // Chup nhanh 3072 byte cua LocalPlayer de tim offset Vector3 toa do thuc
+    constexpr size_t SNAP_SIZE = 0xC00;
+    std::vector<uint8_t> snap1(SNAP_SIZE), snap2(SNAP_SIZE);
+    if (!read_mem(pid, localPlr, snap1.data(), SNAP_SIZE, true)) return 1;
+
+    printf("\n>>> HAY CHAY NHAN VAT DI KHOANG 5-10 MET TRONG 4 GIAY... <<<\n");
+    for (int s = 4; s >= 1; --s) {
+        printf("  Con %d giay...\n", s);
+        fflush(stdout);
+        sleep(1);
+    }
+
+    if (!read_mem(pid, localPlr, snap2.data(), SNAP_SIZE, true)) return 1;
+
+    printf("\n[*] Cac offset Vector3 thay doi theo buoc chay (1.5m - 80m):\n");
+    int found = 0;
+    for (size_t off = 0x10; off + 12 <= SNAP_SIZE; off += 4) {
+        Vec3 v1{}, v2{};
+        std::memcpy(&v1, snap1.data() + off, 12);
+        std::memcpy(&v2, snap2.data() + off, 12);
+        if (!is_valid_vec3(v1) || !is_valid_vec3(v2)) continue;
+
+        // Loai bo vector don vi (huong nhin / goc xoay)
+        float n1 = std::sqrt(v1.x * v1.x + v1.y * v1.y + v1.z * v1.z);
+        float n2 = std::sqrt(v2.x * v2.x + v2.y * v2.y + v2.z * v2.z);
+        if (std::fabs(n1 - 1.0f) < 0.05f && std::fabs(n2 - 1.0f) < 0.05f) continue;
+
+        float moved = vec3_dist(v1, v2);
+        if (moved < 1.5f || moved > 80.0f) continue;
+
+        printf("  +0x%03zx | Truoc:(%7.2f, %7.2f, %7.2f) -> Sau:(%7.2f, %7.2f, %7.2f) | Dich: %.2fm\n",
+               off, v1.x, v1.y, v1.z, v2.x, v2.y, v2.z, moved);
+
+        // Doi chieu tren toi da 2 nguoi choi khac o cung offset
+        size_t check_n = std::min<size_t>(others.size(), 2);
+        for (size_t j = 0; j < check_n; ++j) {
+            Vec3 ov = read_val<Vec3>(pid, others[j] + off);
+            if (is_valid_vec3(ov)) {
+                printf("          -> Other[%zu]: (%7.2f, %7.2f, %7.2f) | Dist=%.2fm\n",
+                       j, ov.x, ov.y, ov.z, vec3_dist(v2, ov));
+            }
+        }
+        ++found;
+    }
+
+    if (found == 0) {
+        printf("[-] Khong thay Vector3 truc tiep nao thay doi trong Player (0x0..0xC00).\n");
+        printf("    (Co the nhan vat chua chay, hoac toa do nam ben trong Unity Transform +0x10 / +0xAE0)\n");
+    }
     return 0;
 }
