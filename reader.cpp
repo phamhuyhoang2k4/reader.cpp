@@ -42,10 +42,10 @@ namespace Offsets {
     constexpr uintptr_t UNITY_HIER_TRS  = 0x18;
 }
 
-constexpr float SCREEN_W   = 1520.0f;
-constexpr float SCREEN_H   = 720.0f;
-constexpr float CENTER_X   = SCREEN_W * 0.5f;
-constexpr float CENTER_Y   = SCREEN_H * 0.5f;
+constexpr float SCREEN_W    = 1520.0f;
+constexpr float SCREEN_H    = 720.0f;
+constexpr float CENTER_X    = SCREEN_W * 0.5f;
+constexpr float CENTER_Y    = SCREEN_H * 0.5f;
 constexpr uint16_t UDP_PORT = 27015;
 
 struct Vec2 {
@@ -109,7 +109,6 @@ T read_val(pid_t pid, uintptr_t addr) {
     return val;
 }
 
-// Doc chuoi ten va loc bo dau phay / xuong dong de khong vo dinh dang goi tin
 std::string read_il2cpp_string(pid_t pid, uintptr_t str_ptr) {
     if (!is_valid_ptr(str_ptr)) return "";
     int32_t len = read_val<int32_t>(pid, str_ptr + 0x10);
@@ -272,7 +271,6 @@ bool world_to_screen(const float m[16], const Vec3 &p, Vec2 &out) {
     return std::isfinite(out.x) && std::isfinite(out.y);
 }
 
-// Che do tu kiem tra goi tin UDP (--listen): nhan 3 khung roi in ra Terminal
 int run_udp_listener() {
     int sock = socket(AF_INET, SOCK_DGRAM, 0);
     if (sock < 0) {
@@ -302,7 +300,7 @@ int run_udp_listener() {
     for (int i = 1; i <= 3; ++i) {
         ssize_t n = recvfrom(sock, buf, sizeof(buf) - 1, 0, nullptr, nullptr);
         if (n <= 0) {
-            printf("[-] Het thoi gian cho (khong nhan duoc goi tin nao). Hay dam bao ff_reader dang chay nen.\n");
+            printf("[-] Het thoi gian cho (khong nhan duoc goi tin nao).\n");
             close(sock);
             return 1;
         }
@@ -311,7 +309,7 @@ int run_udp_listener() {
         usleep(150000);
     }
 
-    printf("\n[+] XAC NHAN MOC 4.1 THANH CONG: Luong UDP 127.0.0.1:%u hoat dong on dinh.\n", UDP_PORT);
+    printf("\n[+] Luong UDP 127.0.0.1:%u hoat dong on dinh.\n", UDP_PORT);
     close(sock);
     return 0;
 }
@@ -403,15 +401,15 @@ int main(int argc, char **argv) {
                 if (f2.y < -120.0f || h2.y > SCREEN_H + 120.0f) continue;
 
                 OverlayTarget t{};
-                t.head_x  = h2.x;
-                t.head_y  = h2.y;
-                t.feet_y  = f2.y;
-                t.box_h   = box_h;
-                t.dist    = vec3_dist(my_pos, feet_3d);
+                t.head_x   = h2.x;
+                t.head_y   = h2.y;
+                t.feet_y   = f2.y;
+                t.box_h    = box_h;
+                t.dist     = vec3_dist(my_pos, feet_3d);
                 int32_t tm = read_val<int32_t>(pid, p + Offsets::PLR_TEAM_INDEX);
-                t.is_ally = (my_team != 0 && tm == my_team) ? 1 : 0;
-                t.is_bot  = read_val<uint8_t>(pid, p + Offsets::PLR_IS_BOT) != 0 ? 1 : 0;
-                t.nick    = read_il2cpp_string(pid, read_val<uintptr_t>(pid, p + Offsets::PLR_NICKNAME));
+                t.is_ally  = (my_team != 0 && tm == my_team) ? 1 : 0;
+                t.is_bot   = read_val<uint8_t>(pid, p + Offsets::PLR_IS_BOT) != 0 ? 1 : 0;
+                t.nick     = read_il2cpp_string(pid, read_val<uintptr_t>(pid, p + Offsets::PLR_NICKNAME));
                 visible.push_back(std::move(t));
             }
 
@@ -421,12 +419,7 @@ int main(int argc, char **argv) {
                           return a.dist < b.dist;
                       });
         }
-            }
-        }
 
-        // Dinh dang goi tin:
-        // Dong 1: F,<w>,<h>,<so_muc_tieu>,<frame_id>
-        // Cac dong sau: T,<head_x>,<head_y>,<feet_y>,<box_h>,<dist>,<ally>,<bot>,<nick>
         int len = snprintf(packet, sizeof(packet), "F,%.0f,%.0f,%zu,%llu\n",
                            SCREEN_W, SCREEN_H, visible.size(),
                            static_cast<unsigned long long>(++frame_id));
@@ -448,7 +441,7 @@ int main(int argc, char **argv) {
             fflush(stdout);
         }
 
-        usleep(20000); // 20ms (~50 FPS)
+        usleep(20000);
     }
 
     close(sock);
