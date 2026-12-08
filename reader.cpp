@@ -33,7 +33,6 @@ namespace Offsets {
     constexpr uintptr_t PLR_CACHED_PTR  = 0x10;
     constexpr uintptr_t PLR_IS_DEAD     = 0x7C;
     constexpr uintptr_t PLR_TEAM_INDEX  = 0x430;
-    constexpr uintptr_t PLR_NICKNAME    = 0x498;
     constexpr uintptr_t PLR_IS_BOT      = 0x4A0;
 
     constexpr uintptr_t UNITY_GO        = 0x30;
@@ -47,6 +46,7 @@ constexpr float SCREEN_H    = 720.0f;
 constexpr float CENTER_X    = SCREEN_W * 0.5f;
 constexpr float CENTER_Y    = SCREEN_H * 0.5f;
 constexpr uint16_t UDP_PORT = 27015;
+constexpr size_t MAX_SEND   = 12;
 
 struct Vec2 {
     float x, y;
@@ -75,11 +75,8 @@ struct OverlayTarget {
     float head_x;
     float head_y;
     float feet_y;
-    float box_h;
     float dist;
-    int is_ally;
     int is_bot;
-    std::string nick;
 };
 
 static volatile sig_atomic_t g_running = 1;
@@ -107,24 +104,6 @@ T read_val(pid_t pid, uintptr_t addr) {
     T val{};
     read_mem(pid, addr, &val, sizeof(T));
     return val;
-}
-
-std::string read_il2cpp_string(pid_t pid, uintptr_t str_ptr) {
-    if (!is_valid_ptr(str_ptr)) return "";
-    int32_t len = read_val<int32_t>(pid, str_ptr + 0x10);
-    if (len <= 0 || len > 32) return "";
-    std::vector<uint16_t> buf(static_cast<size_t>(len));
-    if (!read_mem(pid, str_ptr + 0x14, buf.data(), buf.size() * 2)) return "";
-    std::string out;
-    out.reserve(buf.size());
-    for (uint16_t ch : buf) {
-        if (ch >= 32 && ch < 127 && ch != ',' && ch != '\n' && ch != '\r') {
-            out.push_back(static_cast<char>(ch));
-        } else {
-            out.push_back('?');
-        }
-    }
-    return out;
 }
 
 pid_t find_pid(const char *pkg) {
@@ -225,29 +204,29 @@ bool get_player_world_pos(pid_t pid, uintptr_t player_ptr, Vec3 &out) {
     return true;
 }
 
-std::vector<uintptr_t> get_players(pid_t pid, uintptr_t matchObj, uintptr_t local_klass) {
-    std::vector<uintptr_t> players;
+void get_players(pid_t pid, uintptr_t matchObj, uintptr_t local_klass, std::vector<uintptr_t> &out) {
+    out.clear();
     uintptr_t dict = read_val<uintptr_t>(pid, matchObj + Offsets::PLAYER_DICT);
-    if (!is_valid_ptr(dict)) return players;
+    if (!is_valid_ptr(dict)) return;
 
     uintptr_t entries = read_val<uintptr_t>(pid, dict + 0x18);
     int32_t count     = read_val<int32_t>(pid, dict + 0x20);
-    if (!is_valid_ptr(entries) || count <= 0 || count > 250) return players;
+    if (!is_valid_ptr(entries) || count <= 0 || count > 250) return;
 
     int32_t max_len = read_val<int32_t>(pid, entries + 0x18);
     if (max_len > 0 && count > max_len) count = max_len;
 
-    std::vector<DictEntry24> buf(static_cast<size_t>(count));
-    if (!read_mem(pid, entries + 0x20, buf.data(), buf.size() * sizeof(DictEntry24))) return players;
+    static std::vector<DictEntry24> buf;
+    buf.resize(static_cast<size_t>(count));
+    if (!read_mem(pid, entries + 0x20, buf.data(), buf.size() * sizeof(DictEntry24))) return;
 
     for (const auto &e : buf) {
         if (e.hashCode < 0) continue;
         uintptr_t p = untag_ptr(e.value);
         if (!is_valid_ptr(p)) continue;
         if (untag_ptr(read_val<uintptr_t>(pid, p)) != local_klass) continue;
-        players.push_back(p);
+        out.push_back(p);
     }
-    return players;
 }
 
 bool read_camera_vp(pid_t pid, uintptr_t matchGame, float vp[16]) {
@@ -273,14 +252,9 @@ bool world_to_screen(const float m[16], const Vec3 &p, Vec2 &out) {
 
 int run_udp_listener() {
     int sock = socket(AF_INET, SOCK_DGRAM, 0);
-    if (sock < 0) {
-        printf("[-] Khong tao duoc UDP socket: %s\n", strerror(errno));
-        return 1;
-    }
-
+    if (sock < 0) return 1;
     int reuse = 1;
     setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
-
     struct timeval tv{5, 0};
     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
@@ -288,28 +262,24 @@ int run_udp_listener() {
     addr.sin_family      = AF_INET;
     addr.sin_port        = htons(UDP_PORT);
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-
     if (bind(sock, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) < 0) {
-        printf("[-] Bind cong %u that bai: %s\n", UDP_PORT, strerror(errno));
         close(sock);
         return 1;
     }
 
-    printf("[*] Dang lang nghe UDP 127.0.0.1:%u (toi da 5 giay)...\n", UDP_PORT);
-    char buf[4096];
+    printf("[*] Dang lang nghe UDP 127.0.0.1:%u...\n", UDP_PORT);
+    char buf[2048];
     for (int i = 1; i <= 3; ++i) {
         ssize_t n = recvfrom(sock, buf, sizeof(buf) - 1, 0, nullptr, nullptr);
         if (n <= 0) {
-            printf("[-] Het thoi gian cho (khong nhan duoc goi tin nao).\n");
+            printf("[-] Khong nhan duoc goi tin.\n");
             close(sock);
             return 1;
         }
         buf[n] = '\0';
-        printf("\n--- GOI TIN #%d (%zd bytes) ---\n%s", i, n, buf);
+        printf("\n--- GOI #%d (%zd bytes) ---\n%s", i, n, buf);
         usleep(150000);
     }
-
-    printf("\n[+] Luong UDP 127.0.0.1:%u hoat dong on dinh.\n", UDP_PORT);
     close(sock);
     return 0;
 }
@@ -323,69 +293,60 @@ int main(int argc, char **argv) {
     signal(SIGTERM, handle_sigint);
 
     pid_t pid = find_pid("com.dts.freefireth");
-    if (pid <= 0) {
-        printf("[-] Khong tim thay tien trinh com.dts.freefireth\n");
-        return 1;
-    }
+    if (pid <= 0) return 1;
 
     uintptr_t base = find_module_base(pid, "libil2cpp.so");
     uint32_t magic = 0;
-    if (base == 0 || !read_mem(pid, base, &magic, sizeof(magic)) || magic != 0x464C457F) {
-        printf("[-] Loi doc ELF Magic\n");
-        return 1;
-    }
+    if (base == 0 || !read_mem(pid, base, &magic, sizeof(magic)) || magic != 0x464C457F) return 1;
 
     uintptr_t slot    = read_val<uintptr_t>(pid, base + Offsets::GAMEFACADE_GOT);
     uintptr_t cls     = read_val<uintptr_t>(pid, slot);
-    uintptr_t statics = read_val<uintptr_t>(pid, cls + Offsets::STATIC_FIELDS);
-    if (!is_valid_ptr(statics)) {
-        printf("[-] Khong doc duoc GameFacade static_fields\n");
-        return 1;
+    uintptr_t statics = is_valid_ptr(cls) ? read_val<uintptr_t>(pid, cls + Offsets::STATIC_FIELDS) : 0;
+    if (!is_valid_ptr(statics) && is_valid_ptr(slot)) {
+        statics = read_val<uintptr_t>(pid, slot + Offsets::STATIC_FIELDS);
     }
+    if (!is_valid_ptr(statics)) return 1;
 
     int sock = socket(AF_INET, SOCK_DGRAM, 0);
-    if (sock < 0) {
-        printf("[-] Loi tao UDP socket: %s\n", strerror(errno));
-        return 1;
-    }
+    if (sock < 0) return 1;
 
     struct sockaddr_in dst{};
     dst.sin_family      = AF_INET;
     dst.sin_port        = htons(UDP_PORT);
     dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 
-    printf("[+] FF_READER UDP DAEMON dang chay (PID=%d -> 127.0.0.1:%u | ~50Hz)\n", pid, UDP_PORT);
-    fflush(stdout);
-
-    char packet[4096];
-    uint64_t frame_id = 0;
+    char packet[1024];
+    std::vector<uintptr_t> raw_players;
+    std::vector<OverlayTarget> visible;
+    raw_players.reserve(64);
+    visible.reserve(32);
 
     while (g_running) {
-        if (kill(pid, 0) != 0) {
-            printf("\n[-] Tien trinh game da dong.\n");
-            break;
-        }
+        if (kill(pid, 0) != 0) break;
 
         uintptr_t matchGame = read_val<uintptr_t>(pid, statics + Offsets::CUR_MATCH_GAME);
         uintptr_t matchObj  = is_valid_ptr(matchGame) ? read_val<uintptr_t>(pid, matchGame + Offsets::M_MATCH) : 0;
         uintptr_t localPlr  = is_valid_ptr(matchObj)  ? untag_ptr(read_val<uintptr_t>(pid, matchObj + Offsets::LOCAL_PLAYER)) : 0;
 
+        visible.clear();
         Vec3 my_pos{};
         float vp[16]{};
-        std::vector<OverlayTarget> visible;
-        int32_t my_team = 0;
 
         if (is_valid_ptr(localPlr) &&
             get_player_world_pos(pid, localPlr, my_pos) &&
             read_camera_vp(pid, matchGame, vp)) {
 
             uintptr_t local_klass = untag_ptr(read_val<uintptr_t>(pid, localPlr));
-            my_team               = read_val<int32_t>(pid, localPlr + Offsets::PLR_TEAM_INDEX);
-            auto raw_players      = get_players(pid, matchObj, local_klass);
+            int32_t my_team       = read_val<int32_t>(pid, localPlr + Offsets::PLR_TEAM_INDEX);
+            get_players(pid, matchObj, local_klass, raw_players);
 
             for (uintptr_t p : raw_players) {
                 if (p == localPlr) continue;
                 if (read_val<uint8_t>(pid, p + Offsets::PLR_IS_DEAD) != 0) continue;
+
+                // Bo qua dong doi ngay tu dau (khong doc Transform, khong gui qua UDP)
+                int32_t tm = read_val<int32_t>(pid, p + Offsets::PLR_TEAM_INDEX);
+                if (my_team != 0 && tm == my_team) continue;
 
                 Vec3 feet_3d{};
                 if (!get_player_world_pos(pid, p, feet_3d)) continue;
@@ -395,56 +356,43 @@ int main(int argc, char **argv) {
                 if (!world_to_screen(vp, feet_3d, f2) || !world_to_screen(vp, head_3d, h2)) continue;
 
                 float box_h = f2.y - h2.y;
-                // Ha nguong xuong 0.5px de giu lai toan bo muc tieu tam xa co trong RAM
-                if (box_h < 0.5f || box_h > SCREEN_H * 1.6f) continue;
-                if (h2.x < -120.0f || h2.x > SCREEN_W + 120.0f) continue;
-                if (f2.y < -120.0f || h2.y > SCREEN_H + 120.0f) continue;
+                if (box_h < 6.0f || box_h > SCREEN_H * 1.4f) continue;
+                if (h2.x < -60.0f || h2.x > SCREEN_W + 60.0f) continue;
+                if (f2.y < -60.0f || h2.y > SCREEN_H + 60.0f) continue;
 
                 OverlayTarget t{};
-                t.head_x   = h2.x;
-                t.head_y   = h2.y;
-                t.feet_y   = f2.y;
-                t.box_h    = box_h;
-                t.dist     = vec3_dist(my_pos, feet_3d);
-                int32_t tm = read_val<int32_t>(pid, p + Offsets::PLR_TEAM_INDEX);
-                t.is_ally  = (my_team != 0 && tm == my_team) ? 1 : 0;
-                t.is_bot   = read_val<uint8_t>(pid, p + Offsets::PLR_IS_BOT) != 0 ? 1 : 0;
-                t.nick     = read_il2cpp_string(pid, read_val<uintptr_t>(pid, p + Offsets::PLR_NICKNAME));
-                visible.push_back(std::move(t));
+                t.head_x = h2.x;
+                t.head_y = h2.y;
+                t.feet_y = f2.y;
+                t.dist   = vec3_dist(my_pos, feet_3d);
+                t.is_bot = read_val<uint8_t>(pid, p + Offsets::PLR_IS_BOT) != 0 ? 1 : 0;
+                visible.push_back(t);
             }
 
-            // Sap xep gan -> xa de uu tien goi tin va ve muc tieu gan de len tren
-            std::sort(visible.begin(), visible.end(),
-                      [](const OverlayTarget &a, const OverlayTarget &b) {
-                          return a.dist < b.dist;
-                      });
+            if (visible.size() > 1) {
+                std::sort(visible.begin(), visible.end(),
+                          [](const OverlayTarget &a, const OverlayTarget &b) {
+                              return a.dist < b.dist;
+                          });
+            }
         }
 
-        int len = snprintf(packet, sizeof(packet), "F,%.0f,%.0f,%zu,%llu\n",
-                           SCREEN_W, SCREEN_H, visible.size(),
-                           static_cast<unsigned long long>(++frame_id));
-
-        for (const auto &t : visible) {
-            if (len >= static_cast<int>(sizeof(packet)) - 128) break;
+        size_t send_n = std::min(visible.size(), MAX_SEND);
+        int len = snprintf(packet, sizeof(packet), "F,%.0f,%.0f,%zu\n", SCREEN_W, SCREEN_H, send_n);
+        for (size_t i = 0; i < send_n; ++i) {
+            const auto &t = visible[i];
+            if (len >= static_cast<int>(sizeof(packet)) - 64) break;
             len += snprintf(packet + len, sizeof(packet) - static_cast<size_t>(len),
-                            "T,%.1f,%.1f,%.1f,%.1f,%.1f,%d,%d,%s\n",
-                            t.head_x, t.head_y, t.feet_y, t.box_h, t.dist,
-                            t.is_ally, t.is_bot, t.nick.c_str());
+                            "T,%.0f,%.0f,%.0f,%.0f,%d\n",
+                            t.head_x, t.head_y, t.feet_y, t.dist, t.is_bot);
         }
 
         sendto(sock, packet, static_cast<size_t>(len), 0,
                reinterpret_cast<struct sockaddr *>(&dst), sizeof(dst));
 
-        if (frame_id % 50 == 0) {
-            printf("\r[+] Da phat %llu khung | Muc tieu trong MH: %2zu | Kich thuoc goi: %4d bytes   ",
-                   static_cast<unsigned long long>(frame_id), visible.size(), len);
-            fflush(stdout);
-        }
-
-        usleep(20000);
+        usleep(33000); // ~30 FPS, giam ~40% tai CPU so voi 50 FPS
     }
 
     close(sock);
-    printf("\n[+] Da dung FF_READER UDP daemon.\n");
     return 0;
 }
