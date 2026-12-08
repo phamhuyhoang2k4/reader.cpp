@@ -380,4 +380,27 @@ int main() {
             if (t.on_screen) {
                 ++visible_cnt;
                 const char *mark = (t.fov_px < 45.0f) ? ">>TRUNG<<" : "TRONG_MH ";
-                printf(" %3zu | %-8s | %-16s | %
+                printf(" %3zu | %-8s | %-16s | %5.1fm | (%4.0f, %4.0f)  | %4.0fpx | (%+5.0f, %+5.0f)\n",
+                       i + 1, mark, t.nick.c_str(), t.dist,
+                       t.head_2d.x, t.head_2d.y, t.box_h, t.dx, t.dy);
+            } else if (t.in_front) {
+                const char *side = (t.head_2d.x < 0.0f) ? "NGOAI_TR " : "NGOAI_PH ";
+                printf(" %3zu | %-8s | %-16s | %5.1fm | (%5.0f, %4.0f) | %4.0fpx | -\n",
+                       i + 1, side, t.nick.c_str(), t.dist,
+                       t.head_2d.x, t.head_2d.y, t.box_h);
+            } else {
+                printf(" %3zu | SAU_LUNG | %-16s | %5.1fm |       -       |    -  | -\n",
+                       i + 1, t.nick.c_str(), t.dist);
+            }
+        }
+
+        printf("-------------------------------------------------------------------------------------\n");
+        printf("Trong man hinh: %d / %zu muc tieu | Team cua ban: %d\n",
+               visible_cnt, targets.size(), my_team);
+        fflush(stdout);
+        usleep(100000); // 100ms (~10 lan/giay)
+    }
+
+    printf("\n[+] Da dung ff_reader an toan.\n");
+    return 0;
+}
