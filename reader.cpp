@@ -1,6 +1,5 @@
 #include <algorithm>
 #include <arpa/inet.h>
-#include <atomic>
 #include <cerrno>
 #include <cmath>
 #include <csignal>
@@ -9,18 +8,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
-#include <fcntl.h>
 #include <fstream>
-#include <linux/input.h>
-#include <linux/uinput.h>
-#include <mutex>
 #include <netinet/in.h>
 #include <string>
 #include <sys/socket.h>
-#include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/uio.h>
-#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -48,18 +41,20 @@ namespace Offsets {
     constexpr uintptr_t UNITY_HIER_TRS  = 0x18;
 }
 
-constexpr float SCREEN_W      = 1520.0f;
-constexpr float SCREEN_H      = 720.0f;
-constexpr float CENTER_X      = SCREEN_W * 0.5f;
-constexpr float CENTER_Y      = SCREEN_H * 0.5f;
-constexpr uint16_t UDP_DATA_P = 27015;
-constexpr uint16_t UDP_CTRL_P = 27016;
-constexpr size_t MAX_SEND     = 12;
-constexpr const char *AIM_CFG_PATH = "/data/local/tmp/ff_aim.cfg";
-constexpr const char *TOUCH_DEV    = "/dev/input/event2";
+constexpr float SCREEN_W    = 1520.0f;
+constexpr float SCREEN_H    = 720.0f;
+constexpr float CENTER_X    = SCREEN_W * 0.5f;
+constexpr float CENTER_Y    = SCREEN_H * 0.5f;
+constexpr uint16_t UDP_PORT = 27015;
+constexpr size_t MAX_SEND   = 12;
 
-struct Vec2 { float x, y; };
-struct Vec3 { float x, y, z; };
+struct Vec2 {
+    float x, y;
+};
+
+struct Vec3 {
+    float x, y, z;
+};
 
 struct TransformTRS {
     float px, py, pz, pw;
@@ -77,26 +72,11 @@ struct DictEntry24 {
 static_assert(sizeof(DictEntry24) == 24, "DictEntry24 must be 24 bytes");
 
 struct OverlayTarget {
-    uintptr_t ptr;
     float head_x;
     float head_y;
     float feet_y;
-    float box_h;
     float dist;
     int is_bot;
-};
-
-struct AimConfig {
-    int enabled      = 1;
-    float fov        = 160.0f;
-    float body_pad   = 22.0f;
-    float gain       = 0.28f;
-    float max_step   = 28.0f;
-    float deadzone   = 6.0f;
-    float aim_y      = 0.08f;
-    float fire_x     = 1251.0f;
-    float fire_y     = 506.0f;
-    float fire_r     = 90.0f;
 };
 
 static volatile sig_atomic_t g_running = 1;
@@ -270,365 +250,6 @@ bool world_to_screen(const float m[16], const Vec3 &p, Vec2 &out) {
     return std::isfinite(out.x) && std::isfinite(out.y);
 }
 
-class UInputTouch {
-    int fd_ = -1;
-    int tracking_id_ = 100;
-    bool active_ = false;
-    float cur_x_ = 980.0f;
-    float cur_y_ = 440.0f;
-
-    void emit(uint16_t type, uint16_t code, int32_t val) {
-        struct input_event ev{};
-        ev.type  = type;
-        ev.code  = code;
-        ev.value = val;
-        (void)write(fd_, &ev, sizeof(ev));
-    }
-
-    static void landscape_to_raw(int lx, int ly, int &rx, int &ry) {
-        if (lx < 0) lx = 0; else if (lx > 1519) lx = 1519;
-        if (ly < 0) ly = 0; else if (ly > 719)  ly = 719;
-        rx = 719 - ly;
-        ry = lx;
-    }
-
-public:
-    bool init() {
-        fd_ = open("/dev/uinput", O_WRONLY | O_NONBLOCK);
-        if (fd_ < 0) return false;
-
-        ioctl(fd_, UI_SET_EVBIT, EV_KEY);
-        ioctl(fd_, UI_SET_KEYBIT, BTN_TOUCH);
-        ioctl(fd_, UI_SET_EVBIT, EV_ABS);
-        ioctl(fd_, UI_SET_ABSBIT, ABS_MT_SLOT);
-        ioctl(fd_, UI_SET_ABSBIT, ABS_MT_TRACKING_ID);
-        ioctl(fd_, UI_SET_ABSBIT, ABS_MT_POSITION_X);
-        ioctl(fd_, UI_SET_ABSBIT, ABS_MT_POSITION_Y);
-        ioctl(fd_, UI_SET_PROPBIT, INPUT_PROP_DIRECT);
-
-        struct uinput_user_dev uidev{};
-        snprintf(uidev.name, UINPUT_MAX_NAME_SIZE, "ff_virt_touch");
-        uidev.id.bustype = BUS_VIRTUAL;
-        uidev.id.vendor  = 0x1234;
-        uidev.id.product = 0x5678;
-        uidev.id.version = 1;
-
-        uidev.absmin[ABS_MT_SLOT]        = 0;
-        uidev.absmax[ABS_MT_SLOT]        = 9;
-        uidev.absmin[ABS_MT_TRACKING_ID] = 0;
-        uidev.absmax[ABS_MT_TRACKING_ID] = 65535;
-        uidev.absmin[ABS_MT_POSITION_X]  = 0;
-        uidev.absmax[ABS_MT_POSITION_X]  = 719;
-        uidev.absmin[ABS_MT_POSITION_Y]  = 0;
-        uidev.absmax[ABS_MT_POSITION_Y]  = 1519;
-
-        if (write(fd_, &uidev, sizeof(uidev)) != static_cast<ssize_t>(sizeof(uidev)) ||
-            ioctl(fd_, UI_DEV_CREATE) < 0) {
-            close(fd_);
-            fd_ = -1;
-            return false;
-        }
-        usleep(250000);
-        return true;
-    }
-
-    bool is_ready() const { return fd_ >= 0; }
-    bool is_active() const { return active_; }
-
-    void touch_down(int lx, int ly) {
-        if (fd_ < 0) return;
-        cur_x_ = static_cast<float>(lx);
-        cur_y_ = static_cast<float>(ly);
-        int rx, ry;
-        landscape_to_raw(lx, ly, rx, ry);
-        emit(EV_ABS, ABS_MT_SLOT, 0);
-        emit(EV_ABS, ABS_MT_TRACKING_ID, ++tracking_id_);
-        emit(EV_ABS, ABS_MT_POSITION_X, rx);
-        emit(EV_ABS, ABS_MT_POSITION_Y, ry);
-        emit(EV_KEY, BTN_TOUCH, 1);
-        emit(EV_SYN, SYN_REPORT, 0);
-        active_ = true;
-    }
-
-    void touch_move(int lx, int ly) {
-        if (fd_ < 0 || !active_) return;
-        cur_x_ = static_cast<float>(lx);
-        cur_y_ = static_cast<float>(ly);
-        int rx, ry;
-        landscape_to_raw(lx, ly, rx, ry);
-        emit(EV_ABS, ABS_MT_SLOT, 0);
-        emit(EV_ABS, ABS_MT_POSITION_X, rx);
-        emit(EV_ABS, ABS_MT_POSITION_Y, ry);
-        emit(EV_SYN, SYN_REPORT, 0);
-    }
-
-    void nudge(float step_x, float step_y) {
-        if (fd_ < 0) return;
-        if (!active_) {
-            touch_down(980, 440);
-        }
-        float nx = cur_x_ + step_x;
-        float ny = cur_y_ + step_y;
-        if (nx < 780.0f || nx > 1200.0f || ny < 120.0f || ny > 600.0f) {
-            touch_up();
-            return;
-        }
-        touch_move(static_cast<int>(std::lround(nx)), static_cast<int>(std::lround(ny)));
-    }
-
-    void touch_up() {
-        if (fd_ < 0 || !active_) return;
-        emit(EV_ABS, ABS_MT_SLOT, 0);
-        emit(EV_ABS, ABS_MT_TRACKING_ID, -1);
-        emit(EV_KEY, BTN_TOUCH, 0);
-        emit(EV_SYN, SYN_REPORT, 0);
-        active_ = false;
-    }
-
-    void destroy() {
-        if (fd_ >= 0) {
-            touch_up();
-            ioctl(fd_, UI_DEV_DESTROY);
-            close(fd_);
-            fd_ = -1;
-        }
-    }
-
-    ~UInputTouch() { destroy(); }
-};
-
-class TouchMonitor {
-    struct SlotState {
-        bool down = false;
-        bool just_down = false;
-        bool is_fire_finger = false;
-        int raw_x = 0;
-        int raw_y = 0;
-    };
-
-    int fd_ = -1;
-    std::atomic<bool> firing_{false};
-    std::atomic<float> fire_x_{1251.0f};
-    std::atomic<float> fire_y_{506.0f};
-    std::atomic<float> fire_r_{90.0f};
-    std::thread th_;
-    bool started_ = false;
-
-    void loop() {
-        SlotState slots[10]{};
-        int cur_slot = 0;
-        struct input_event ev{};
-
-        while (g_running && fd_ >= 0) {
-            ssize_t n = read(fd_, &ev, sizeof(ev));
-            if (n != static_cast<ssize_t>(sizeof(ev))) {
-                if (errno == EAGAIN || errno == EINTR) {
-                    usleep(4000);
-                    continue;
-                }
-                break;
-            }
-
-            if (ev.type == EV_KEY && ev.code == BTN_TOUCH && ev.value == 0) {
-                for (int i = 0; i < 10; ++i) {
-                    slots[i].down = false;
-                    slots[i].just_down = false;
-                    slots[i].is_fire_finger = false;
-                }
-                firing_.store(false);
-            } else if (ev.type == EV_ABS) {
-                if (ev.code == ABS_MT_SLOT) {
-                    if (ev.value >= 0 && ev.value < 10) cur_slot = ev.value;
-                } else if (ev.code == ABS_MT_TRACKING_ID) {
-                    if (ev.value >= 0) {
-                        if (!slots[cur_slot].down) slots[cur_slot].just_down = true;
-                        slots[cur_slot].down = true;
-                    } else {
-                        slots[cur_slot].down = false;
-                        slots[cur_slot].just_down = false;
-                        slots[cur_slot].is_fire_finger = false;
-                    }
-                } else if (ev.code == ABS_MT_POSITION_X) {
-                    slots[cur_slot].raw_x = ev.value;
-                } else if (ev.code == ABS_MT_POSITION_Y) {
-                    slots[cur_slot].raw_y = ev.value;
-                }
-            } else if (ev.type == EV_SYN && ev.code == SYN_REPORT) {
-                float fx = fire_x_.load();
-                float fy = fire_y_.load();
-                float fr2 = fire_r_.load();
-                fr2 *= fr2;
-
-                bool hit = false;
-                for (int i = 0; i < 10; ++i) {
-                    if (!slots[i].down) continue;
-                    if (slots[i].just_down) {
-                        float lx = static_cast<float>(slots[i].raw_y);
-                        float ly = static_cast<float>(719 - slots[i].raw_x);
-                        float dx = lx - fx;
-                        float dy = ly - fy;
-                        slots[i].is_fire_finger = (dx * dx + dy * dy <= fr2);
-                        slots[i].just_down = false;
-                    }
-                    if (slots[i].is_fire_finger) hit = true;
-                }
-                firing_.store(hit);
-            }
-        }
-    }
-
-public:
-    bool start(const char *dev_path) {
-        fd_ = open(dev_path, O_RDONLY | O_NONBLOCK);
-        if (fd_ < 0) return false;
-        started_ = true;
-        th_ = std::thread(&TouchMonitor::loop, this);
-        return true;
-    }
-
-    void update_zone(float x, float y, float r) {
-        fire_x_.store(x);
-        fire_y_.store(y);
-        fire_r_.store(r);
-    }
-
-    bool is_firing() const { return firing_.load(); }
-
-    void stop() {
-        if (fd_ >= 0) {
-            close(fd_);
-            fd_ = -1;
-        }
-        if (started_ && th_.joinable()) th_.join();
-        started_ = false;
-    }
-
-    ~TouchMonitor() { stop(); }
-};
-
-class ConfigController {
-    std::mutex mtx_;
-    AimConfig cfg_;
-    time_t last_mtime_ = 0;
-    int ctrl_sock_ = -1;
-    std::thread ctrl_th_;
-    bool ctrl_started_ = false;
-
-    void save_file_locked() {
-        std::ofstream out(AIM_CFG_PATH, std::ios::trunc);
-        if (out) {
-            out << "enabled=" << cfg_.enabled << "\n"
-                << "fov=" << cfg_.fov << "\n"
-                << "body_pad=" << cfg_.body_pad << "\n"
-                << "gain=" << cfg_.gain << "\n"
-                << "max_step=" << cfg_.max_step << "\n"
-                << "deadzone=" << cfg_.deadzone << "\n"
-                << "aim_y=" << cfg_.aim_y << "\n"
-                << "fire_x=" << cfg_.fire_x << "\n"
-                << "fire_y=" << cfg_.fire_y << "\n"
-                << "fire_r=" << cfg_.fire_r << "\n";
-        }
-        struct stat st{};
-        if (stat(AIM_CFG_PATH, &st) == 0) last_mtime_ = st.st_mtime;
-    }
-
-    void ctrl_loop() {
-        char buf[256];
-        while (g_running && ctrl_sock_ >= 0) {
-            ssize_t n = recvfrom(ctrl_sock_, buf, sizeof(buf) - 1, 0, nullptr, nullptr);
-            if (n <= 0) {
-                if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) continue;
-                break;
-            }
-            buf[n] = '\0';
-            if (std::strncmp(buf, "CFG,", 4) == 0) {
-                int en = 1;
-                float fv = 160.0f, gn = 0.28f, ay = 0.08f, fx = 1251.0f, fy = 506.0f;
-                if (std::sscanf(buf + 4, "%d,%f,%f,%f,%f,%f", &en, &fv, &gn, &ay, &fx, &fy) == 6) {
-                    std::lock_guard<std::mutex> lk(mtx_);
-                    cfg_.enabled = en ? 1 : 0;
-                    cfg_.fov     = std::clamp(fv, 40.0f, 500.0f);
-                    cfg_.gain    = std::clamp(gn, 0.05f, 0.70f);
-                    cfg_.aim_y   = std::clamp(ay, 0.0f, 0.7f);
-                    cfg_.fire_x  = std::clamp(fx, 0.0f, SCREEN_W);
-                    cfg_.fire_y  = std::clamp(fy, 0.0f, SCREEN_H);
-                    save_file_locked();
-                }
-            }
-        }
-    }
-
-public:
-    void init_and_start_listener() {
-        poll_file();
-        ctrl_sock_ = socket(AF_INET, SOCK_DGRAM, 0);
-        if (ctrl_sock_ >= 0) {
-            int reuse = 1;
-            setsockopt(ctrl_sock_, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
-            struct timeval tv{0, 200000};
-            setsockopt(ctrl_sock_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-
-            struct sockaddr_in addr{};
-            addr.sin_family      = AF_INET;
-            addr.sin_port        = htons(UDP_CTRL_P);
-            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-            if (bind(ctrl_sock_, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) == 0) {
-                ctrl_started_ = true;
-                ctrl_th_ = std::thread(&ConfigController::ctrl_loop, this);
-            }
-        }
-    }
-
-    void poll_file() {
-        struct stat st{};
-        std::lock_guard<std::mutex> lk(mtx_);
-        if (stat(AIM_CFG_PATH, &st) != 0) {
-            if (last_mtime_ == 0) {
-                save_file_locked();
-                last_mtime_ = 1;
-            }
-            return;
-        }
-        if (st.st_mtime == last_mtime_) return;
-        last_mtime_ = st.st_mtime;
-
-        std::ifstream in(AIM_CFG_PATH);
-        std::string line;
-        while (std::getline(in, line)) {
-            auto eq = line.find('=');
-            if (eq == std::string::npos) continue;
-            std::string k = line.substr(0, eq);
-            float v = std::strtof(line.substr(eq + 1).c_str(), nullptr);
-            if (k == "enabled")       cfg_.enabled  = static_cast<int>(v);
-            else if (k == "fov")      cfg_.fov      = v;
-            else if (k == "body_pad") cfg_.body_pad = v;
-            else if (k == "gain")     cfg_.gain     = v;
-            else if (k == "max_step") cfg_.max_step = v;
-            else if (k == "deadzone") cfg_.deadzone = v;
-            else if (k == "aim_y")    cfg_.aim_y    = v;
-            else if (k == "fire_x")   cfg_.fire_x   = v;
-            else if (k == "fire_y")   cfg_.fire_y   = v;
-            else if (k == "fire_r")   cfg_.fire_r   = v;
-        }
-    }
-
-    AimConfig snapshot() {
-        std::lock_guard<std::mutex> lk(mtx_);
-        return cfg_;
-    }
-
-    void stop() {
-        if (ctrl_sock_ >= 0) {
-            close(ctrl_sock_);
-            ctrl_sock_ = -1;
-        }
-        if (ctrl_started_ && ctrl_th_.joinable()) ctrl_th_.join();
-        ctrl_started_ = false;
-    }
-
-    ~ConfigController() { stop(); }
-};
-
 int run_udp_listener() {
     int sock = socket(AF_INET, SOCK_DGRAM, 0);
     if (sock < 0) return 1;
@@ -639,17 +260,19 @@ int run_udp_listener() {
 
     struct sockaddr_in addr{};
     addr.sin_family      = AF_INET;
-    addr.sin_port        = htons(UDP_DATA_P);
+    addr.sin_port        = htons(UDP_PORT);
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     if (bind(sock, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) < 0) {
         close(sock);
         return 1;
     }
 
+    printf("[*] Dang lang nghe UDP 127.0.0.1:%u...\n", UDP_PORT);
     char buf[2048];
     for (int i = 1; i <= 3; ++i) {
         ssize_t n = recvfrom(sock, buf, sizeof(buf) - 1, 0, nullptr, nullptr);
         if (n <= 0) {
+            printf("[-] Khong nhan duoc goi tin.\n");
             close(sock);
             return 1;
         }
@@ -662,14 +285,12 @@ int run_udp_listener() {
 }
 
 int main(int argc, char **argv) {
+    if (argc > 1 && std::strcmp(argv[1], "--listen") == 0) {
+        return run_udp_listener();
+    }
+
     signal(SIGINT, handle_sigint);
     signal(SIGTERM, handle_sigint);
-
-    bool esp_only = false;
-    for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--listen") == 0) return run_udp_listener();
-        if (std::strcmp(argv[i], "--esp-only") == 0) esp_only = true;
-    }
 
     pid_t pid = find_pid("com.dts.freefireth");
     if (pid <= 0) return 1;
@@ -691,22 +312,8 @@ int main(int argc, char **argv) {
 
     struct sockaddr_in dst{};
     dst.sin_family      = AF_INET;
-    dst.sin_port        = htons(UDP_DATA_P);
+    dst.sin_port        = htons(UDP_PORT);
     dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-
-    // O che do --esp-only: KHONG mo /dev/uinput, KHONG doc cam ung, KHONG chay luong cau hinh
-    ConfigController cfg_ctrl;
-    UInputTouch virt_touch;
-    TouchMonitor touch_mon;
-    AimConfig aim_cfg{};
-
-    if (!esp_only) {
-        cfg_ctrl.init_and_start_listener();
-        aim_cfg = cfg_ctrl.snapshot();
-        virt_touch.init();
-        touch_mon.update_zone(aim_cfg.fire_x, aim_cfg.fire_y, aim_cfg.fire_r);
-        touch_mon.start(TOUCH_DEV);
-    }
 
     char packet[1024];
     std::vector<uintptr_t> raw_players;
@@ -714,18 +321,8 @@ int main(int argc, char **argv) {
     raw_players.reserve(64);
     visible.reserve(32);
 
-    uintptr_t locked_plr = 0;
-    uint64_t tick = 0;
-
     while (g_running) {
         if (kill(pid, 0) != 0) break;
-        ++tick;
-
-        if (!esp_only) {
-            if (tick % 60 == 0) cfg_ctrl.poll_file();
-            aim_cfg = cfg_ctrl.snapshot();
-            touch_mon.update_zone(aim_cfg.fire_x, aim_cfg.fire_y, aim_cfg.fire_r);
-        }
 
         uintptr_t matchGame = read_val<uintptr_t>(pid, statics + Offsets::CUR_MATCH_GAME);
         uintptr_t matchObj  = is_valid_ptr(matchGame) ? read_val<uintptr_t>(pid, matchGame + Offsets::M_MATCH) : 0;
@@ -763,102 +360,38 @@ int main(int argc, char **argv) {
                 if (f2.y < -60.0f || h2.y > SCREEN_H + 60.0f) continue;
 
                 OverlayTarget t{};
-                t.ptr    = p;
                 t.head_x = h2.x;
                 t.head_y = h2.y;
                 t.feet_y = f2.y;
-                t.box_h  = box_h;
                 t.dist   = vec3_dist(my_pos, feet_3d);
                 t.is_bot = read_val<uint8_t>(pid, p + Offsets::PLR_IS_BOT) != 0 ? 1 : 0;
                 visible.push_back(t);
             }
-        }
 
-        int aim_active_flag = 0;
-        if (!esp_only) {
-            bool want_aim = (aim_cfg.enabled != 0) && virt_touch.is_ready() && touch_mon.is_firing();
-            if (want_aim) {
-                const OverlayTarget *chosen = nullptr;
-                if (locked_plr != 0) {
-                    for (const auto &t : visible) {
-                        if (t.ptr == locked_plr) {
-                            float ty = t.head_y + t.box_h * aim_cfg.aim_y;
-                            if (std::hypot(t.head_x - CENTER_X, ty - CENTER_Y) <= aim_cfg.fov) {
-                                chosen = &t;
-                            }
-                            break;
-                        }
-                    }
-                    if (!chosen) locked_plr = 0;
-                }
-
-                if (!chosen) {
-                    float best_body_err = 99999.0f;
-                    for (const auto &t : visible) {
-                        float half_w = std::max(14.0f, t.box_h * 0.30f) + aim_cfg.body_pad;
-                        bool on_body = (std::fabs(t.head_x - CENTER_X) <= half_w) &&
-                                       (CENTER_Y >= t.head_y - aim_cfg.body_pad) &&
-                                       (CENTER_Y <= t.feet_y + aim_cfg.body_pad);
-                        if (!on_body) continue;
-
-                        float mid_y = (t.head_y + t.feet_y) * 0.5f;
-                        float err = std::hypot(t.head_x - CENTER_X, mid_y - CENTER_Y);
-                        if (err < best_body_err) {
-                            best_body_err = err;
-                            chosen = &t;
-                        }
-                    }
-                    if (chosen) locked_plr = chosen->ptr;
-                }
-
-                if (chosen) {
-                    aim_active_flag = 1;
-                    float target_y = chosen->head_y + chosen->box_h * aim_cfg.aim_y;
-                    float dx = chosen->head_x - CENTER_X;
-                    float dy = target_y - CENTER_Y;
-                    if (std::hypot(dx, dy) > aim_cfg.deadzone) {
-                        float sx = std::clamp(dx * aim_cfg.gain, -aim_cfg.max_step, aim_cfg.max_step);
-                        float sy = std::clamp(dy * aim_cfg.gain, -aim_cfg.max_step, aim_cfg.max_step);
-                        virt_touch.nudge(sx, sy);
-                    }
-                } else if (virt_touch.is_active()) {
-                    virt_touch.touch_up();
-                }
-            } else {
-                locked_plr = 0;
-                if (virt_touch.is_active()) virt_touch.touch_up();
-            }
-        }
-
-        if (esp_only || (tick % 2 == 0)) {
             if (visible.size() > 1) {
                 std::sort(visible.begin(), visible.end(),
                           [](const OverlayTarget &a, const OverlayTarget &b) {
                               return a.dist < b.dist;
                           });
             }
-            size_t send_n = std::min(visible.size(), MAX_SEND);
-            int len = snprintf(packet, sizeof(packet), "F,%.0f,%.0f,%zu,%d\n",
-                               SCREEN_W, SCREEN_H, send_n, aim_active_flag);
-            for (size_t i = 0; i < send_n; ++i) {
-                const auto &t = visible[i];
-                if (len >= static_cast<int>(sizeof(packet)) - 64) break;
-                len += snprintf(packet + len, sizeof(packet) - static_cast<size_t>(len),
-                                "T,%.0f,%.0f,%.0f,%.0f,%d\n",
-                                t.head_x, t.head_y, t.feet_y, t.dist, t.is_bot);
-            }
-            sendto(sock, packet, static_cast<size_t>(len), 0,
-                   reinterpret_cast<struct sockaddr *>(&dst), sizeof(dst));
         }
 
-        usleep(esp_only ? 33000 : 16000);
+        size_t send_n = std::min(visible.size(), MAX_SEND);
+        int len = snprintf(packet, sizeof(packet), "F,%.0f,%.0f,%zu\n", SCREEN_W, SCREEN_H, send_n);
+        for (size_t i = 0; i < send_n; ++i) {
+            const auto &t = visible[i];
+            if (len >= static_cast<int>(sizeof(packet)) - 64) break;
+            len += snprintf(packet + len, sizeof(packet) - static_cast<size_t>(len),
+                            "T,%.0f,%.0f,%.0f,%.0f,%d\n",
+                            t.head_x, t.head_y, t.feet_y, t.dist, t.is_bot);
+        }
+
+        sendto(sock, packet, static_cast<size_t>(len), 0,
+               reinterpret_cast<struct sockaddr *>(&dst), sizeof(dst));
+
+        usleep(33000);
     }
 
-    if (!esp_only) {
-        cfg_ctrl.stop();
-        touch_mon.stop();
-        virt_touch.destroy();
-    }
     close(sock);
     return 0;
 }
