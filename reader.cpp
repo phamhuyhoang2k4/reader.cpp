@@ -46,7 +46,8 @@ constexpr float SCREEN_H    = 720.0f;
 constexpr float CENTER_X    = SCREEN_W * 0.5f;
 constexpr float CENTER_Y    = SCREEN_H * 0.5f;
 constexpr uint16_t UDP_PORT = 27015;
-constexpr size_t MAX_SEND   = 12;
+constexpr size_t MAX_SEND   = 8;       // Giam xuong 8 dich gan nhat cho may 3GB RAM
+constexpr float MAX_DIST    = 150.0f;  // Pham vi toi da (met) - chinh 100.0f / 120.0f / 150.0f tuy y
 
 struct Vec2 {
     float x, y;
@@ -89,6 +90,17 @@ static uintptr_t untag_ptr(uintptr_t addr) {
 static bool is_valid_ptr(uintptr_t addr) {
     uintptr_t p = untag_ptr(addr);
     return p >= 0x10000000ULL && (p & 0x7ULL) == 0;
+}
+
+void protect_oom(pid_t target_pid, const char *score = "-700") {
+    if (target_pid <= 0) return;
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/oom_score_adj", target_pid);
+    FILE *f = fopen(path, "w");
+    if (f) {
+        fputs(score, f);
+        fclose(f);
+    }
 }
 
 bool read_mem(pid_t pid, uintptr_t addr, void *buf, size_t size) {
@@ -267,7 +279,7 @@ int run_udp_listener() {
         return 1;
     }
 
-    printf("[*] Dang lang nghe UDP 127.0.0.1:%u...\n", UDP_PORT);
+    printf("[*] Dang lang nghe UDP 127.0.0.1:%u (MAX_DIST=%.0fm)...\n", UDP_PORT, MAX_DIST);
     char buf[2048];
     for (int i = 1; i <= 3; ++i) {
         ssize_t n = recvfrom(sock, buf, sizeof(buf) - 1, 0, nullptr, nullptr);
@@ -295,6 +307,8 @@ int main(int argc, char **argv) {
     pid_t pid = find_pid("com.dts.freefireth");
     if (pid <= 0) return 1;
 
+    protect_oom(getpid());
+
     uintptr_t base = find_module_base(pid, "libil2cpp.so");
     uint32_t magic = 0;
     if (base == 0 || !read_mem(pid, base, &magic, sizeof(magic)) || magic != 0x464C457F) return 1;
@@ -321,8 +335,19 @@ int main(int argc, char **argv) {
     raw_players.reserve(64);
     visible.reserve(32);
 
+    pid_t ov_pid = -1;
+    uint32_t tick = 0;
+
     while (g_running) {
         if (kill(pid, 0) != 0) break;
+
+        // Dinh ky moi ~2 giay gia co muc uu tien RAM cho FFOverlay chong LMKD
+        if ((tick++ % 60) == 0) {
+            if (ov_pid <= 0 || kill(ov_pid, 0) != 0) {
+                ov_pid = find_pid("com.ff.overlay");
+            }
+            protect_oom(ov_pid);
+        }
 
         uintptr_t matchGame = read_val<uintptr_t>(pid, statics + Offsets::CUR_MATCH_GAME);
         uintptr_t matchObj  = is_valid_ptr(matchGame) ? read_val<uintptr_t>(pid, matchGame + Offsets::M_MATCH) : 0;
@@ -349,6 +374,11 @@ int main(int argc, char **argv) {
 
                 Vec3 feet_3d{};
                 if (!get_player_world_pos(pid, p, feet_3d)) continue;
+
+                // Cat som theo khoang cach: bo qua chieu 3D->2D va bo doc them RAM voi dich qua xa
+                float dist = vec3_dist(my_pos, feet_3d);
+                if (dist > MAX_DIST) continue;
+
                 Vec3 head_3d = { feet_3d.x, feet_3d.y + 1.65f, feet_3d.z };
 
                 Vec2 f2{}, h2{};
@@ -363,7 +393,7 @@ int main(int argc, char **argv) {
                 t.head_x = h2.x;
                 t.head_y = h2.y;
                 t.feet_y = f2.y;
-                t.dist   = vec3_dist(my_pos, feet_3d);
+                t.dist   = dist;
                 t.is_bot = read_val<uint8_t>(pid, p + Offsets::PLR_IS_BOT) != 0 ? 1 : 0;
                 visible.push_back(t);
             }
