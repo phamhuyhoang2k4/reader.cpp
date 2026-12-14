@@ -46,8 +46,8 @@ constexpr float SCREEN_H    = 720.0f;
 constexpr float CENTER_X    = SCREEN_W * 0.5f;
 constexpr float CENTER_Y    = SCREEN_H * 0.5f;
 constexpr uint16_t UDP_PORT = 27015;
-constexpr size_t MAX_SEND   = 8;       // Giam xuong 8 dich gan nhat cho may 3GB RAM
-constexpr float MAX_DIST    = 150.0f;  // Pham vi toi da (met) - chinh 100.0f / 120.0f / 150.0f tuy y
+constexpr size_t MAX_SEND   = 8;
+constexpr float MAX_DIST    = 150.0f;
 
 struct Vec2 {
     float x, y;
@@ -172,8 +172,9 @@ static float vec3_dist(const Vec3 &a, const Vec3 &b) {
     return std::sqrt(dx * dx + dy * dy + dz * dz);
 }
 
-bool get_player_world_pos(pid_t pid, uintptr_t player_ptr, Vec3 &out) {
-    uintptr_t cached = untag_ptr(read_val<uintptr_t>(pid, player_ptr + Offsets::PLR_CACHED_PTR));
+// Doc toa do 3D cua bat ky Unity Component nao (Player hoac Camera)
+bool get_component_world_pos(pid_t pid, uintptr_t comp_ptr, Vec3 &out) {
+    uintptr_t cached = untag_ptr(read_val<uintptr_t>(pid, comp_ptr + Offsets::PLR_CACHED_PTR));
     if (!is_valid_ptr(cached)) return false;
 
     uintptr_t go  = untag_ptr(read_val<uintptr_t>(pid, cached + Offsets::UNITY_GO));
@@ -241,22 +242,24 @@ void get_players(pid_t pid, uintptr_t matchObj, uintptr_t local_klass, std::vect
     }
 }
 
-bool read_camera_vp(pid_t pid, uintptr_t matchGame, float vp[16]) {
+bool read_camera_vp(pid_t pid, uintptr_t matchGame, float vp[16], uintptr_t *out_cam_cs = nullptr) {
     uintptr_t cam_mgr = untag_ptr(read_val<uintptr_t>(pid, matchGame + Offsets::CAM_MGR));
     if (!is_valid_ptr(cam_mgr)) return false;
     uintptr_t cam_cs  = untag_ptr(read_val<uintptr_t>(pid, cam_mgr + Offsets::CAM_MGR_MAIN));
     if (!is_valid_ptr(cam_cs)) return false;
+    if (out_cam_cs) *out_cam_cs = cam_cs;
     uintptr_t cam_nat = untag_ptr(read_val<uintptr_t>(pid, cam_cs + Offsets::CAM_NATIVE_PTR));
     if (!is_valid_ptr(cam_nat)) return false;
     return read_mem(pid, cam_nat + Offsets::CAM_VP_MATRIX, vp, sizeof(float) * 16);
 }
 
-bool world_to_screen(const float m[16], const Vec3 &p, Vec2 &out) {
+bool world_to_screen(const float m[16], const Vec3 &p, Vec2 &out, float *out_w = nullptr) {
     float x = p.x * m[0] + p.y * m[4] + p.z * m[8]  + m[12];
     float y = p.x * m[1] + p.y * m[5] + p.z * m[9]  + m[13];
     float w = p.x * m[3] + p.y * m[7] + p.z * m[11] + m[15];
     if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(w) || w <= 0.35f) return false;
 
+    if (out_w) *out_w = w;
     out.x = CENTER_X * (1.0f + x / w);
     out.y = CENTER_Y * (1.0f - y / w);
     return std::isfinite(out.x) && std::isfinite(out.y);
@@ -279,7 +282,7 @@ int run_udp_listener() {
         return 1;
     }
 
-    printf("[*] Dang lang nghe UDP 127.0.0.1:%u (MAX_DIST=%.0fm)...\n", UDP_PORT, MAX_DIST);
+    printf("[*] Dang lang nghe UDP 127.0.0.1:%u (MAX_DIST=%.0fm, ho tro spectate)...\n", UDP_PORT, MAX_DIST);
     char buf[2048];
     for (int i = 1; i <= 3; ++i) {
         ssize_t n = recvfrom(sock, buf, sizeof(buf) - 1, 0, nullptr, nullptr);
@@ -338,10 +341,14 @@ int main(int argc, char **argv) {
     pid_t ov_pid = -1;
     uint32_t tick = 0;
 
+    // Cache theo tung tran de giu thong tin doi & class khi localPlr da chet/spectate
+    uintptr_t cached_match = 0;
+    uintptr_t cached_klass = 0;
+    int32_t cached_team    = 0;
+
     while (g_running) {
         if (kill(pid, 0) != 0) break;
 
-        // Dinh ky moi ~2 giay gia co muc uu tien RAM cho FFOverlay chong LMKD
         if ((tick++ % 60) == 0) {
             if (ov_pid <= 0 || kill(ov_pid, 0) != 0) {
                 ov_pid = find_pid("com.ff.overlay");
@@ -353,36 +360,71 @@ int main(int argc, char **argv) {
         uintptr_t matchObj  = is_valid_ptr(matchGame) ? read_val<uintptr_t>(pid, matchGame + Offsets::M_MATCH) : 0;
         uintptr_t localPlr  = is_valid_ptr(matchObj)  ? untag_ptr(read_val<uintptr_t>(pid, matchObj + Offsets::LOCAL_PLAYER)) : 0;
 
+        // Reset cache khi doi sang tran moi hoac thoat ra sanh
+        if (matchObj != cached_match) {
+            cached_match = matchObj;
+            cached_klass = 0;
+            cached_team  = 0;
+        }
+
+        if (is_valid_ptr(localPlr)) {
+            uintptr_t k = untag_ptr(read_val<uintptr_t>(pid, localPlr));
+            if (is_valid_ptr(k)) cached_klass = k;
+
+            int32_t cur_team = read_val<int32_t>(pid, localPlr + Offsets::PLR_TEAM_INDEX);
+            if (cur_team != 0) cached_team = cur_team;
+        }
+
         visible.clear();
-        Vec3 my_pos{};
         float vp[16]{};
+        uintptr_t cam_cs = 0;
 
-        if (is_valid_ptr(localPlr) &&
-            get_player_world_pos(pid, localPlr, my_pos) &&
-            read_camera_vp(pid, matchGame, vp)) {
+        if (is_valid_ptr(matchObj) &&
+            is_valid_ptr(cached_klass) &&
+            read_camera_vp(pid, matchGame, vp, &cam_cs)) {
 
-            uintptr_t local_klass = untag_ptr(read_val<uintptr_t>(pid, localPlr));
-            int32_t my_team       = read_val<int32_t>(pid, localPlr + Offsets::PLR_TEAM_INDEX);
-            get_players(pid, matchObj, local_klass, raw_players);
+            bool local_alive = is_valid_ptr(localPlr) &&
+                               read_val<uint8_t>(pid, localPlr + Offsets::PLR_IS_DEAD) == 0;
+
+            // Chon goc do khoang cach: con song -> localPlr; da chet/spectate -> toa do Camera
+            Vec3 ref_pos{};
+            bool has_ref_pos = false;
+            if (local_alive) {
+                has_ref_pos = get_component_world_pos(pid, localPlr, ref_pos);
+            }
+            if (!has_ref_pos && is_valid_ptr(cam_cs)) {
+                has_ref_pos = get_component_world_pos(pid, cam_cs, ref_pos);
+            }
+
+            get_players(pid, matchObj, cached_klass, raw_players);
 
             for (uintptr_t p : raw_players) {
                 if (p == localPlr) continue;
                 if (read_val<uint8_t>(pid, p + Offsets::PLR_IS_DEAD) != 0) continue;
 
                 int32_t tm = read_val<int32_t>(pid, p + Offsets::PLR_TEAM_INDEX);
-                if (my_team != 0 && tm == my_team) continue;
+                if (cached_team != 0 && tm == cached_team) continue;
 
                 Vec3 feet_3d{};
-                if (!get_player_world_pos(pid, p, feet_3d)) continue;
+                if (!get_component_world_pos(pid, p, feet_3d)) continue;
 
-                // Cat som theo khoang cach: bo qua chieu 3D->2D va bo doc them RAM voi dich qua xa
-                float dist = vec3_dist(my_pos, feet_3d);
-                if (dist > MAX_DIST) continue;
+                float dist = 0.0f;
+                if (has_ref_pos) {
+                    dist = vec3_dist(ref_pos, feet_3d);
+                    if (dist > MAX_DIST) continue;
+                }
 
                 Vec3 head_3d = { feet_3d.x, feet_3d.y + 1.65f, feet_3d.z };
 
                 Vec2 f2{}, h2{};
-                if (!world_to_screen(vp, feet_3d, f2) || !world_to_screen(vp, head_3d, h2)) continue;
+                float w_depth = 0.0f;
+                if (!world_to_screen(vp, feet_3d, f2, &w_depth) || !world_to_screen(vp, head_3d, h2)) continue;
+
+                // Du phong khi khong doc duoc toa do 3D cua camera: dung do sau w (met)
+                if (!has_ref_pos) {
+                    dist = w_depth;
+                    if (dist > MAX_DIST) continue;
+                }
 
                 float box_h = f2.y - h2.y;
                 if (box_h < 6.0f || box_h > SCREEN_H * 1.4f) continue;
