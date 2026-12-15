@@ -36,6 +36,8 @@ namespace Offsets {
     constexpr uintptr_t PLR_IS_DEAD     = 0x7C;
     constexpr uintptr_t PLR_TEAM_INDEX  = 0x430;
     constexpr uintptr_t PLR_IS_BOT      = 0x4A0;
+    constexpr uintptr_t PLR_HEAD_NODE   = 0x6A0; // ITransformNode (GBKFHDFCPMD)
+    constexpr uintptr_t TFNODE_TF       = 0x10;  // TransformNode.<transform>
 
     constexpr uintptr_t UNITY_GO        = 0x30;
     constexpr uintptr_t UNITY_COMP_ARR  = 0x30;
@@ -227,6 +229,28 @@ bool get_component_world_pos(pid_t pid, uintptr_t comp_ptr, Vec3 &out) {
     return get_native_transform_pos(pid, tf, out);
 }
 
+bool get_player_head_pos(pid_t pid, uintptr_t plr_ptr, const Vec3 &feet, Vec3 &out) {
+    uintptr_t node = untag_ptr(read_val<uintptr_t>(pid, plr_ptr + Offsets::PLR_HEAD_NODE));
+    if (is_valid_ptr(node)) {
+        uintptr_t tf_cs = untag_ptr(read_val<uintptr_t>(pid, node + Offsets::TFNODE_TF));
+        if (is_valid_ptr(tf_cs)) {
+            uintptr_t tf_nat = untag_ptr(read_val<uintptr_t>(pid, tf_cs + Offsets::PLR_CACHED_PTR));
+            Vec3 h{};
+            if (get_native_transform_pos(pid, tf_nat, h)) {
+                float dx = h.x - feet.x;
+                float dy = h.y - feet.y;
+                float dz = h.z - feet.z;
+                if (dy >= 0.05f && dy <= 2.30f && (dx * dx + dz * dz) <= 6.25f) {
+                    out = h;
+                    return true;
+                }
+            }
+        }
+    }
+    out = { feet.x, feet.y + 1.65f, feet.z };
+    return false;
+}
+
 void get_players(pid_t pid, uintptr_t matchObj, uintptr_t local_klass, std::vector<uintptr_t> &out) {
     out.clear();
     uintptr_t dict = read_val<uintptr_t>(pid, matchObj + Offsets::PLAYER_DICT);
@@ -292,7 +316,7 @@ int run_udp_listener() {
         return 1;
     }
 
-    printf("[*] Dang lang nghe UDP 127.0.0.1:%u (MAX_DIST=%.0fm, FF VN + FF TH)...\n", UDP_PORT, MAX_DIST);
+    printf("[*] Dang lang nghe UDP 127.0.0.1:%u (HeadNode, FF VN + FF TH)...\n", UDP_PORT);
     char buf[2048];
     for (int i = 1; i <= 3; ++i) {
         ssize_t n = recvfrom(sock, buf, sizeof(buf) - 1, 0, nullptr, nullptr);
@@ -349,8 +373,10 @@ int main(int argc, char **argv) {
     }
     if (!is_valid_ptr(statics)) return 1;
 
-    printf("[*] Attached: %s (PID=%d, base=0x%lx, GOT=0x%lx)\n",
-           active_pkg, pid, static_cast<unsigned long>(base), static_cast<unsigned long>(gamefacade_got));
+    printf("[*] Attached: %s (PID=%d, base=0x%lx, GOT=0x%lx, HeadNode=0x%lx)\n",
+           active_pkg, pid, static_cast<unsigned long>(base),
+           static_cast<unsigned long>(gamefacade_got),
+           static_cast<unsigned long>(Offsets::PLR_HEAD_NODE));
     fflush(stdout);
 
     int sock = socket(AF_INET, SOCK_DGRAM, 0);
@@ -440,7 +466,8 @@ int main(int argc, char **argv) {
                     if (dist > MAX_DIST) continue;
                 }
 
-                Vec3 head_3d = { feet_3d.x, feet_3d.y + 1.65f, feet_3d.z };
+                Vec3 head_3d{};
+                get_player_head_pos(pid, p, feet_3d, head_3d);
 
                 Vec2 f2{}, h2{};
                 float w_depth = 0.0f;
