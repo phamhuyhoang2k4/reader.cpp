@@ -18,13 +18,12 @@
 #include <vector>
 
 namespace Offsets {
-    constexpr uintptr_t GAMEFACADE_GOT_TH = 0xA72E4E0; // com.dts.freefireth
-    constexpr uintptr_t GAMEFACADE_GOT_VN = 0xA72E8A0; // com.garena.ffvn
+    constexpr uintptr_t GAMEFACADE_GOT  = 0xA44FCB8; // com.garena.ffvn (OB moi)
 
     constexpr uintptr_t STATIC_FIELDS   = 0xB8;
     constexpr uintptr_t CUR_MATCH_GAME  = 0x8;
     constexpr uintptr_t M_MATCH         = 0x90;
-    constexpr uintptr_t CAM_MGR         = 0xD8;
+    constexpr uintptr_t CAM_MGR         = 0xE0;
     constexpr uintptr_t LOCAL_PLAYER    = 0xD8;
     constexpr uintptr_t PLAYER_DICT     = 0x148;
 
@@ -34,9 +33,9 @@ namespace Offsets {
 
     constexpr uintptr_t PLR_CACHED_PTR  = 0x10;
     constexpr uintptr_t PLR_IS_DEAD     = 0x7C;
-    constexpr uintptr_t PLR_TEAM_INDEX  = 0x430;
-    constexpr uintptr_t PLR_IS_BOT      = 0x4A0;
-    constexpr uintptr_t PLR_HEAD_NODE   = 0x6A0; // ITransformNode (GBKFHDFCPMD)
+    constexpr uintptr_t PLR_TEAM_INDEX  = 0x4A8;
+    constexpr uintptr_t PLR_IS_BOT      = 0x518;
+    constexpr uintptr_t PLR_HEAD_NODE   = 0x720; // ITransformNode (HMLALBOMDAL)
     constexpr uintptr_t TFNODE_TF       = 0x10;  // TransformNode.<transform>
 
     constexpr uintptr_t UNITY_GO        = 0x30;
@@ -45,13 +44,14 @@ namespace Offsets {
     constexpr uintptr_t UNITY_HIER_TRS  = 0x18;
 }
 
-constexpr float SCREEN_W    = 1520.0f;
-constexpr float SCREEN_H    = 720.0f;
-constexpr float CENTER_X    = SCREEN_W * 0.5f;
-constexpr float CENTER_Y    = SCREEN_H * 0.5f;
-constexpr uint16_t UDP_PORT = 27015;
-constexpr size_t MAX_SEND   = 8;
-constexpr float MAX_DIST    = 150.0f;
+constexpr const char *TARGET_PKG = "com.garena.ffvn";
+constexpr float SCREEN_W         = 1520.0f;
+constexpr float SCREEN_H         = 720.0f;
+constexpr float CENTER_X         = SCREEN_W * 0.5f;
+constexpr float CENTER_Y         = SCREEN_H * 0.5f;
+constexpr uint16_t UDP_PORT      = 27015;
+constexpr size_t MAX_SEND        = 8;
+constexpr float MAX_DIST         = 150.0f;
 
 struct Vec2 {
     float x, y;
@@ -82,11 +82,6 @@ struct OverlayTarget {
     float feet_y;
     float dist;
     int is_bot;
-};
-
-struct GameTarget {
-    const char *pkg;
-    uintptr_t gamefacade_got;
 };
 
 static volatile sig_atomic_t g_running = 1;
@@ -316,7 +311,7 @@ int run_udp_listener() {
         return 1;
     }
 
-    printf("[*] Dang lang nghe UDP 127.0.0.1:%u (HeadNode, FF VN + FF TH)...\n", UDP_PORT);
+    printf("[*] Dang lang nghe UDP 127.0.0.1:%u (FF VN OB moi)...\n", UDP_PORT);
     char buf[2048];
     for (int i = 1; i <= 3; ++i) {
         ssize_t n = recvfrom(sock, buf, sizeof(buf) - 1, 0, nullptr, nullptr);
@@ -341,22 +336,7 @@ int main(int argc, char **argv) {
     signal(SIGINT, handle_sigint);
     signal(SIGTERM, handle_sigint);
 
-    const GameTarget targets[] = {
-        { "com.garena.ffvn",    Offsets::GAMEFACADE_GOT_VN },
-        { "com.dts.freefireth", Offsets::GAMEFACADE_GOT_TH },
-    };
-
-    pid_t pid = -1;
-    const char *active_pkg = nullptr;
-    uintptr_t gamefacade_got = 0;
-    for (const auto &gt : targets) {
-        pid = find_pid(gt.pkg);
-        if (pid > 0) {
-            active_pkg = gt.pkg;
-            gamefacade_got = gt.gamefacade_got;
-            break;
-        }
-    }
+    pid_t pid = find_pid(TARGET_PKG);
     if (pid <= 0) return 1;
 
     protect_oom(getpid());
@@ -365,7 +345,7 @@ int main(int argc, char **argv) {
     uint32_t magic = 0;
     if (base == 0 || !read_mem(pid, base, &magic, sizeof(magic)) || magic != 0x464C457F) return 1;
 
-    uintptr_t slot    = read_val<uintptr_t>(pid, base + gamefacade_got);
+    uintptr_t slot    = read_val<uintptr_t>(pid, base + Offsets::GAMEFACADE_GOT);
     uintptr_t cls     = read_val<uintptr_t>(pid, slot);
     uintptr_t statics = is_valid_ptr(cls) ? read_val<uintptr_t>(pid, cls + Offsets::STATIC_FIELDS) : 0;
     if (!is_valid_ptr(statics) && is_valid_ptr(slot)) {
@@ -374,8 +354,8 @@ int main(int argc, char **argv) {
     if (!is_valid_ptr(statics)) return 1;
 
     printf("[*] Attached: %s (PID=%d, base=0x%lx, GOT=0x%lx, HeadNode=0x%lx)\n",
-           active_pkg, pid, static_cast<unsigned long>(base),
-           static_cast<unsigned long>(gamefacade_got),
+           TARGET_PKG, pid, static_cast<unsigned long>(base),
+           static_cast<unsigned long>(Offsets::GAMEFACADE_GOT),
            static_cast<unsigned long>(Offsets::PLR_HEAD_NODE));
     fflush(stdout);
 
